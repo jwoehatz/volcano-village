@@ -5,25 +5,32 @@ below a friendly volcano; kids press big buttons to make lava flow, and the
 focus is keeping everyone safe and helping the village recover. Tone:
 preparation, teamwork, restoration — never destruction.
 
-**Status:** Slices 1, 2a and 2b built — all four buttons work. ERUPT makes
-lava, BUILD WALLS and SEND FIRETRUCKS steer and stop it, GO TO SAFETY moves
-villagers and animals to the hill, and the village rebuilds afterward.
+**Status:** Slices 1, 2a, 2b and helpers built — three big buttons. ERUPT makes
+lava, HELP! sends a construction vehicle to build a wall and a firetruck to
+spray the flow, GO TO SAFETY moves villagers and animals to the hill, and the
+village rebuilds afterward.
 
-Screenshots: shots/ — 7 JPEGs (01-idle … 06-recovery, 07-erupt-burst), regenerate with `node shots/capture.mjs`.
+Screenshots: shots/ — 10 JPEGs (01-idle … 08-helpers-build, 09-lava-flow, 10-embers), regenerate with `node shots/capture.mjs`.
 
 **Scale-up pass:** cone peak lowered 500 → 320 px; all sprites drawn 1.8× with outlines; ERUPT now fires a vent flash, 12 lava-bomb embers (48-slot render-side pool) and a 0.5 s warm tint. See `PLAN-SCALEUP.md`.
 
 ## Files
 
-- `index.html` — the game. Single file, plain ESM inline script, Canvas 2D,
-  no dependencies, no build step. ~38.8 KB (budget 250 KB).
+- `index.html` — the game. Inline script, Canvas 2D, no dependencies, no build
+  step. ~42.0 KB. Loads `lava-fx.js` with a relative `<script src>`.
+- `lava-fx.js` — render-only lava fx (~6.1 KB, classic script, `window.LavaFX`):
+  molten bands scrolling downslope, glowing front tongue, crust with fading
+  cracks, wall pooling glow, and a 256-ember pool. It never writes sim state or
+  uses sim RNG. Without it the game falls back to the old flat lava.
 - `smoke.mjs` — headless behavioral smoke harness (node:vm + DOM stub, drives
   the sim through `window.__GAME__`). Run: `node smoke.mjs`.
 - `PLAN-SLICE1.md` — slice 1 design doc: terrain, ERUPT, lava, cooling.
 - `PLAN-SLICE2A.md` — slice 2a design doc: walls and firetrucks.
 - `PLAN-SLICE2B.md` — slice 2b design doc: evacuation, houses, recovery.
+- `PLAN-HELPERS.md` — helpers: construction vehicles build walls, merged HELP! button.
 - `PLAN-SCALEUP.md` — visual scale-up: shorter cone, bigger art, eruption fx.
-- `shots/capture.mjs` — reproducible Playwright screenshot capture (7 shots).
+- `PLAN-LAVA-FX.md` — procedural lava flow + embers plan (S21-S23).
+- `shots/capture.mjs` — reproducible Playwright screenshot capture (10 shots).
 
 ## How it works
 
@@ -40,10 +47,12 @@ Screenshots: shots/ — 7 JPEGs (01-idle … 06-recovery, 07-erupt-burst), regen
   click; a countdown bar (no numbers) drains while the window is open.
 - **Cooling:** each touched cell's heat decays from 1 to 0 over 9 s; below
   0.15 it renders as dark rock. Glowing head, cooling tail.
-- **BUILD WALLS** places a wall at the next of 3 fixed slots (columns 20, 32,
-  41) as a local height bump; the lava route re-traces and goes around it.
-- **SEND FIRETRUCKS** sends a truck that drives to the lava front, sprays it
-  until the front solidifies, then returns on a timer.
+- **HELP!** dispatches helpers. A yellow construction vehicle drives from the
+  village to a wall slot (3 fixed slots, columns 20, 32, 41; ahead of the lava
+  front if it is flowing) and raises the wall over 1.5 s. Only a finished wall
+  bumps the terrain so the lava re-traces around it. If the lava reaches the
+  slot first, the vehicle turns around and goes home. If lava is flowing, the
+  firetruck also drives to the front, sprays it to rock, and returns.
 - **GO TO SAFETY** sends villagers and animals uphill to the safe hill.
   Houses the lava reaches become ruins or catch fire; after the flow cools,
   a recovery loop rebuilds the village and ends with the birds coming back.
@@ -56,8 +65,7 @@ Screenshots: shots/ — 7 JPEGs (01-idle … 06-recovery, 07-erupt-burst), regen
 ## Controls
 
 - **ERUPT** — more clicks = larger, longer flow.
-- **BUILD WALLS** — put up a wall so the lava goes around.
-- **SEND FIRETRUCKS** — spray the lava front until it turns to rock.
+- **HELP!** — helpers build a wall so the lava goes around, and spray the lava front until it turns to rock.
 - **GO TO SAFETY** — move everyone to the safe hill.
 
 ## Smoke
