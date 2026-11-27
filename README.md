@@ -10,7 +10,7 @@ lava, HELP! sends a construction vehicle to build a wall and a firetruck to
 spray the flow, GO TO SAFETY moves villagers and animals to the hill, and the
 village rebuilds afterward.
 
-Screenshots: shots/ — 10 JPEGs (01-idle … 08-helpers-build, 09-lava-flow, 10-embers), regenerate with `node shots/capture.mjs`.
+Screenshots: shots/ — 14 JPEGs (01-idle … 10-embers, 11-cap-burst, 12-boil-over, 13-heli-rescue, 14-heli-arrive), regenerate with `node shots/capture.mjs`.
 
 **Pixel art (2026-11-27):** the game now renders true pixel art: a 320×180 back buffer scaled ×4 nearest-neighbour, a fixed 32-colour palette, sprites authored as code in `style/sprites.px.js`, and lava/embers drawn as 1 px palette rects with a Bayer-dithered glow. The brightest colour (`#fff6c8`) belongs to lava only. See `PLAN-PIXEL-ART.md`.
 
@@ -21,14 +21,15 @@ Screenshots: shots/ — 10 JPEGs (01-idle … 08-helpers-build, 09-lava-flow, 10
 Multi-file static bundle (the 250 KB single-file cap is waived). Relative paths
 only; works from file:// and GitHub Pages with no server or build at runtime.
 
-- `index.html` — the game. Inline script, Canvas 2D, no dependencies (~43 KB).
+- `index.html` — the game. Inline script, Canvas 2D, no dependencies (~51 KB).
   Loads `sprites.js` then `lava-fx.js` with relative `<script src>`.
-- `sprites.js` — generated: the 22 PNGs in `sprites/` as data URIs
-  (`window.VVSprites`, ~7 KB). Data URIs keep the canvas readable under file://
+- `sprites.js` — generated: the 24 PNGs in `sprites/` as data URIs
+  (`window.VVSprites`, ~8 KB). Data URIs keep the canvas readable under file://
   and avoid image requests. Preloaded before the first `draw()`.
-- `sprites/*.png` — built sprite PNGs (22 files, ~5 KB total): sky backdrop,
+- `sprites/*.png` — built sprite PNGs (24 files): sky backdrop,
   houses + ruin, palm + burnt palm, bush, villagers (2 shirts × 2 frames),
-  goat (2 frames), bird, digger (2 poses), firetruck, wall, 3 button icons.
+  goat (2 frames), bird, digger (2 poses), firetruck, rescue helicopter
+  (2 rotor frames), wall, 3 button icons.
 - `lava-fx.js` — render-only lava fx (~7 KB, classic script, `window.LavaFX`):
   heat ramp `h y M m C c` → cooled rock `R r`, scrolling 3-frame molten bands,
   pulsing front tongue, wall pooling, Bayer halo, and a 256-ember pool. It
@@ -37,7 +38,7 @@ only; works from file:// and GitHub Pages with no server or build at runtime.
   is the approved style sample; `style/build-sprites-js.mjs` regenerates `sprites.js`.
 - `smoke.mjs` — headless behavioral smoke harness (node:vm + DOM stub, drives
   the sim through `window.__GAME__`). Run: `node smoke.mjs`.
-- `shots/capture.mjs` — reproducible Playwright screenshot capture (10 shots).
+- `shots/capture.mjs` — reproducible Playwright screenshot capture (14 shots).
 - `shots/verify-pixels.mjs` — numeric pixel checks on the back buffer
   (colour count, off-palette pixels, lava-is-brightest).
 - `PLAN-*.md` — design docs (slice 1, 2a, 2b, helpers, scale-up, lava fx, pixel art).
@@ -96,18 +97,27 @@ node games/volcano-village/style/build-sprites-js.mjs
   cracks and glows the cap and puffs smoke; on the 3rd click the cap bursts
   into 8 fireballs that arc off-screen out to sea, then lava flows again.
 
+## Rescue helicopter (PLAN-HELICOPTER.md)
+
+- If the last intact house catches fire, a rescue helicopter flies in on its
+  own (no button). It hovers over each burning house and drops water, so the
+  house goes back to whole instead of a ruin. It also cools lava near the
+  houses, then flies away. It comes at most once per eruption.
+
 ## Smoke
 
 ```
 node smoke.mjs
 ```
 
-30 assertions (S0-S28 plus S9b), all passing. Slice 1 covers S0-S6 (labels, terrain,
+36 assertions (S0-S34 plus S9b), all passing. Slice 1 covers S0-S6 (labels, terrain,
 erupt, stepped flow, 10s stop, cooling, determinism). Slice 2a adds S7-S10
 (wall placement, lava goes around, truck dispatch, spray and return). Slice 2b
 adds S11-S15 (villagers, evacuation, house ruins/fire, recovery). S9b and S16
 came from the 2026-11-27 review, S17-S20 from helpers, S21-S23 from lava fx, S24-S28 from the vent fix
-(no permanent seal, cap burst, boil-over, 20-cycle soak, keys).
+(no permanent seal, cap burst, boil-over, 20-cycle soak, keys), and S29-S34 from the
+rescue helicopter (trigger, visible within 1 s, douse to intact, leave once per cycle,
+determinism, 600-frame draw).
 The pixel-art port changed no assertion. The last line prints
 `VOLCANO VILLAGE SMOKE OK`.
 
