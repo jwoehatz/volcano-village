@@ -1,0 +1,864 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Volcano Village — Slice 1 — Hatz AI</title>
+<link rel="icon" href="data:,">
+<style>
+:root{color-scheme:light}
+*{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;overflow:hidden;user-select:none;-webkit-user-select:none;font-family:ui-rounded,'SF Pro Rounded',system-ui,sans-serif}
+#game{position:fixed;inset:0;bottom:116px;background:#8ED6F0}
+canvas{position:absolute;inset:0;width:100%;height:100%;display:block;image-rendering:pixelated}
+#ui{position:fixed;left:0;right:0;bottom:0;height:116px;display:flex;gap:14px;padding:14px 16px;background:#2E7D5B;border-top:6px solid #1E5C40}
+button.big{flex:1;height:88px;font-size:24px;font-weight:800;letter-spacing:.06em;border-radius:18px;border:5px solid #1E5C40}
+#btn-erupt{background:#FF7A1A;color:#FFF2D9;border-color:#B34700;box-shadow:0 6px 0 #B34700;cursor:pointer}
+#btn-erupt:active{transform:translateY(4px);box-shadow:0 2px 0 #B34700}
+#btn-safe{background:#2E86DE;color:#FFF2D9;border-color:#1B4F8A;box-shadow:0 6px 0 #1B4F8A;cursor:pointer}
+#btn-safe:active{transform:translateY(4px);box-shadow:0 2px 0 #1B4F8A}
+#btn-walls{background:#8A8A95;color:#FFF2D9;border-color:#5A5A66;box-shadow:0 6px 0 #5A5A66;cursor:pointer}
+#btn-walls:active{transform:translateY(4px);box-shadow:0 2px 0 #5A5A66}
+#btn-trucks{background:#D9453B;color:#FFF2D9;border-color:#8A2E23;box-shadow:0 6px 0 #8A2E23;cursor:pointer}
+#btn-trucks:active{transform:translateY(4px);box-shadow:0 2px 0 #8A2E23}
+button.inactive{background:#9DB8A8;color:#E8F2EA;border-color:#6E8A78;opacity:.55;cursor:default}
+.tag{position:fixed;right:12px;top:10px;font-size:10px;color:#1E5C40;letter-spacing:.1em;pointer-events:none}.tag span{color:#FF7A1A}
+</style></head><body>
+<main id="game" aria-label="Volcano Village"><canvas id="cv" width="1280" height="720"></canvas></main>
+<div class="tag">POWERED BY HATZ<span>.</span>AI</div>
+<div id="ui">
+<button id="btn-erupt" class="big" aria-label="Erupt">ERUPT</button>
+<button id="btn-walls" class="big" aria-label="Build walls">BUILD WALLS</button>
+<button id="btn-trucks" class="big" aria-label="Send firetrucks">SEND FIRETRUCKS</button>
+<button id="btn-safe" class="big" aria-label="Go to safety">GO TO SAFETY</button>
+</div>
+<script>
+(()=>{
+'use strict';
+// Volcano Village — slice 1: height-field terrain + ERUPT + lava route-following
+// with 10s stop + cooling. Sim is headless-separated from render (R10a):
+// stepSim() touches only typed arrays + scalars — zero per-frame allocations (R10c).
+
+// ---- constants (R10d: data-driven tables below) ----
+const COLS=64, COL_W=20, W=1280, H=720;
+const STEP_MS=100;            // fixed sim step: 10 ticks/s (R10a)
+const WINDOW_TICKS=100;       // eruption window: 10 s after the last ERUPT click
+const BURST=5;                // lava volume added per click (visible at the vent at once)
+const TRICKLE=0.2;            // volume/tick while the window is open (10 s -> +20)
+const ADVANCE_TICKS=3;        // primary front: 1 cell / 0.3 s — readable discrete steps
+const SPILL_ADVANCE_TICKS=6;  // back-flank spill: slower, smaller
+const COOL_TICKS=90;          // heat 1.0 -> dark rock in 9 s
+const COOL_RATE=1/COOL_TICKS;
+const ROCK_HEAT=0.15;         // at/below this a cell reads as cooled dark rock
+const VENT=6;                 // crater column — the fork point (both flanks descend)
+const S=1.8;                  // scale-up: sprite draw scale (render only)
+const FX_N=48, FX_PER=12, FX_LIFE=18, FX_G=1.6; // eruption fx pool (render-side)
+
+// 1D height profile: elevation (px above sea) per 20px column, left to right.
+// Volcano cone cols 0-11 (peak/vent at 6), jungle slope 12-43, village plain
+// 44-53, safe hill 54-58 (uphill of the flow's natural stop), beach/sea 59-63.
+const TERRAIN=[
+  70,140,210,262,300,316,320,312,298,284,270,256,242,214,190,170,
+ 153,139,127,117,109,102, 99, 96, 93, 90, 88, 86, 84, 82, 80, 78,
+  76, 74, 72, 70, 68, 66, 64, 62, 60, 58, 56, 54, 52, 50, 48, 46,
+  44, 42, 40, 38, 36, 34,112,130,160,190,160,130,105, 82, 60, 40];
+// --- slice 2a: walls --- pristine profile: walls bump TERRAIN, reset restores.
+const TERRAIN_BASE=TERRAIN.slice();
+
+// scenery tables (static this slice)
+const TREES=[
+  {c:14,h:46},{c:17,h:60},{c:20,h:52},{c:24,h:66},{c:28,h:58},{c:31,h:48},
+  {c:35,h:62},{c:38,h:54},{c:41,h:50},{c:43,h:44}];
+const HOUSES=[{c:45,w:3},{c:49,w:3},{c:52,w:2}];
+const CLOUDS=[{x:180,y:90,r:26},{x:520,y:60,r:34},{x:900,y:110,r:24}];
+
+// --- slice 2b: villagers --- (R10d: params in tables)
+// Villagers wander near homes on the village plain (cols 44-53).
+// x is a float column position; home anchors wander; state: 0 wander, 1 flee, 2 evacuate, 3 safe.
+const VILLAGERS=[
+  {x:45.5,home:45.0},{x:47.2,home:47.0},{x:48.8,home:49.0},
+  {x:50.5,home:50.0},{x:51.8,home:52.0},{x:46.4,home:46.0},
+  {x:49.6,home:49.0}];
+// Animals peek near jungle trees (cols 12-43).
+const ANIMALS=[{x:30.5,home:30.0},{x:36.5,home:36.0},{x:41.5,home:41.0}];
+// Birds: ambient sky positions (x px, y px, phase). They scatter on eruption,
+// return/gather near the safe hill during recovery.
+const BIRDS=[{x:300,y:150,ph:0},{x:560,y:120,ph:2},{x:820,y:170,ph:4},{x:1050,y:140,ph:1}];
+// --- slice 2b: evacuation --- constants
+const DANGER_R=6;          // cols: lava front within this -> auto-escape (calm walk away)
+const SAFE_LO=54,SAFE_HI=58; // safe hill zone columns
+const FLEE_SPEED=0.4;      // cols/tick calm purposeful walk — stays ahead of the flow (gentle tone)
+const WANDER_SPEED=0.02;   // cols/tick idle wander
+const WANDER_TURN=40;      // ticks between wander direction choices
+// --- slice 2b: recovery --- constants
+const FIRE_TICKS=120;      // a passed-by house blazes ~12 s, then self-extinguishes
+const REBUILD_TICKS=80;    // ruin -> house over 8 s (one vehicle, visible progress)
+const REPLANT_TICKS=60;    // tractor replants one scorched tree over 6 s
+const RECOVERY_DELAY=30;   // 3 s of calm after conditions met before vehicles roll
+
+// --- slice 2a: walls --- (R10d: fixed slots on the jungle slope, per design.md)
+// A wall is a local height bump at the slot column. Lava pools against it,
+// then spills around (traceRoute skips walled columns) — walls redirect,
+// never stop (gentle tone). Slots sit on the jungle slope (cols 12-43) where
+// they visibly matter: mid-slope, lower slope, and the village approach.
+const WALL_SLOTS=[20,32,41];
+const WALL_H=26;            // height bump (px) — enough to pool the flow
+const WALL_POOL_TICKS=30;    // 3 s pooling against a wall before spilling around
+// --- slice 2a: firetrucks --- (R10d: params in a table)
+const TRUCKS={base:44.5,    // village base column (drives out from the plain)
+  speed:0.5,                 // cols/tick — faster than the front (0.33): helpers
+  sprayTicks:60,             // 6 s spraying at the flow, then returns
+  solidifyLen:3};            // hot cells cooled to rock per spray pass
+
+// ---- seeded forkable PRNG (sfc32, msp-sim pattern) ----
+function hashStr(str){
+  let h1=1779033703,h2=3144134277,h3=1013904242,h4=2773480762;
+  for(let i=0;i<str.length;i++){
+    const k=str.charCodeAt(i);
+    h1=h2^Math.imul(h1^k,597399067); h2=h3^Math.imul(h2^k,2869860233);
+    h3=h4^Math.imul(h3^k,951274213); h4=h1^Math.imul(h4^k,2716044179);
+  }
+  h1=Math.imul(h3^(h1>>>18),597399067); h2=Math.imul(h4^(h2>>>22),2869860233);
+  h3=Math.imul(h1^(h3>>>17),951274213); h4=Math.imul(h2^(h4>>>19),2716044179);
+  return [(h1^h2^h3^h4)>>>0,(h2^h1)>>>0,(h3^h1)>>>0,(h4^h1)>>>0];
+}
+class Rng{
+  constructor(seed){this.seed=seed;const s=hashStr(seed);
+    this.a=s[0];this.b=s[1];this.c=s[2];this.d=s[3];
+    for(let i=0;i<12;i++)this.next();}
+  next(){this.a>>>=0;this.b>>>=0;this.c>>>=0;this.d>>>=0;
+    let t=(this.a+this.b)|0;
+    this.a=this.b^(this.b>>>9); this.b=(this.c+(this.c<<3))|0;
+    this.c=(this.c<<21)|(this.c>>>11); this.d=(this.d+1)|0;
+    t=(t+this.d)|0; this.c=(this.c+t)|0;
+    return (t>>>0)/4294967296;}
+  fork(name){return new Rng(this.seed+'/'+name);}
+  chance(p){return this.next()<p;}
+}
+
+// ---- steepest-descent route tracing (height-field route-following) ----
+// From a start column, walk to the strictly-lower neighbor (lowest wins,
+// fixed tie-break: travel direction). Stops at a pit or world edge.
+// --- slice 2a: walls --- a wall is a local height bump; placing one just
+// re-runs this trace. The walled column is never a route step: when it
+// blocks the descent, the route JUMPS over it to the column beyond (lava
+// pools at the wall in stepSim, then spills around) — walls redirect,
+// never stop.
+function traceRoute(start,dir){
+  const cols=new Int16Array(COLS); let n=0, i=start;
+  cols[n++]=i;
+  while(n<COLS){
+    const a=i-1, b=i+1; let best=-1;
+    if(a>=0&&TERRAIN[a]<TERRAIN[i]&&!wstate[a]) best=a;
+    if(b<COLS&&TERRAIN[b]<TERRAIN[i]&&!wstate[b]){
+      if(best<0||TERRAIN[b]<TERRAIN[best]||(TERRAIN[b]===TERRAIN[best]&&dir>0)) best=b;
+    }
+    if(best<0){
+      // lower neighbor is walled (or blocked by its bump): spill around —
+      // continue from the column beyond the wall, skipping the wall itself
+      if(a>=0&&wstate[a]&&i-2>=0&&TERRAIN[i-2]<TERRAIN[i]) best=i-2;
+      else if(b<COLS&&wstate[b]&&i+2<COLS&&TERRAIN[i+2]<TERRAIN[i]) best=i+2;
+    }
+    if(best<0) break;
+    i=best; cols[n++]=i;
+  }
+  return cols.subarray(0,n);
+}
+// --- slice 2a: walls --- per-slot state (0 empty, 1 built) + pool timers.
+// wstate must exist before traceRoute() first runs below.
+const wstate=new Uint8Array(COLS);   // indexed by column (slots are sparse)
+const wpool=new Int32Array(COLS);    // pooling ticks at a walled column
+const routeR=traceRoute(VENT+1,+1);  // front flank: vent -> village edge (47 cells)
+const routeL=traceRoute(VENT-1,-1);  // back flank: vent -> left sea cliff (6 cells)
+
+// ---- sim state (headless-runnable via window.__GAME__) ----
+const heat=new Float64Array(COLS);   // per-cell lava heat, 1 = fresh, 0 = cold
+const rocked=new Uint8Array(COLS);   // 1 once lava has touched the cell
+const branches=[
+  {route:routeR,len:routeR.length,front:0,timer:0,period:ADVANCE_TICKS,active:true},
+  {route:routeL,len:routeL.length,front:0,timer:0,period:SPILL_ADVANCE_TICKS,active:false}];
+const sim={tick:0,volume:0,windowTicks:0,ventFlash:0,lastErupt:-1,spill:false,
+  minRock:COLS,maxRock:-1,seed:''};
+
+// --- slice 2b: villagers --- preallocated sim-backed arrays (R10c: no per-frame alloc)
+// Villagers: x (float col), dir (-1/0/+1), state (0 wander 1 flee 2 evacuate 3 safe), timer.
+const vx=new Float64Array(VILLAGERS.length);
+const vdir=new Int8Array(VILLAGERS.length);
+const vstate=new Uint8Array(VILLAGERS.length);   // 0 wander 1 flee 2 evacuate 3 safe
+const vtimer=new Int32Array(VILLAGERS.length);
+// Animals: same shape.
+const ax=new Float64Array(ANIMALS.length);
+const adir=new Int8Array(ANIMALS.length);
+const astate=new Uint8Array(ANIMALS.length);
+const atimer=new Int32Array(ANIMALS.length);
+// Birds: x,y px floats + a mode (0 ambient 1 scattered 2 returning).
+const bx=new Float64Array(BIRDS.length), by=new Float64Array(BIRDS.length);
+const bmode=new Uint8Array(BIRDS.length);
+// Houses: 0 intact, 1 burning, 2 ruin, 3 rebuilding (progress in hprog).
+const hstate=new Uint8Array(HOUSES.length);
+const hprog=new Float64Array(HOUSES.length);      // fire timer / rebuild progress
+// Trees: 0 alive, 1 scorched, 2 replanting (progress in tprog).
+const tstate=new Uint8Array(TREES.length);
+const tprog=new Float64Array(TREES.length);
+// Recovery bookkeeping.
+const rec={active:false,delay:0,ruinsTotal:0,scorchedTotal:0,
+  rebuildIdx:-1,replantIdx:-1,rebuildT:0,replantT:0,done:false};
+let evacuating=false;      // GO TO SAFETY latched island-wide
+let vrng=null;             // forked sfc32 stream 'villagers' (R10a)
+// --- slice 2a: firetruck --- one preallocated entity, no closures (R10c).
+// tmode: 0 idle at base, 1 driving to the flow, 2 spraying, 3 returning.
+const truck={x:TRUCKS.base,dir:1,mode:0,timer:0};
+let wallsBuilt=0;          // count of walls placed this run
+// --- scale-up: eruption fx --- fixed render-side pool (R10c). Ballistic
+// embers evaluated analytically from spawn tick; own LCG counter, never
+// touches sim RNG streams or the state() snapshot (S6 determinism).
+const fxT=new Int32Array(FX_N).fill(-9999), fxVX=new Float32Array(FX_N), fxVY=new Float32Array(FX_N);
+let fxNext=0, fxSeed=1;
+function fxRand(){ fxSeed=(Math.imul(fxSeed,1664525)+1013904223)>>>0; return fxSeed/4294967296; }
+function fxSpawn(){
+  for(let k=0;k<FX_PER;k++){
+    const j=fxNext; fxNext=(fxNext+1)%FX_N;
+    fxT[j]=sim.tick; fxVX[j]=(fxRand()-0.5)*14; fxVY[j]=-(11+fxRand()*9);
+  }
+}
+
+function reset(seed){
+  sim.tick=0; sim.volume=0; sim.windowTicks=0; sim.ventFlash=0;
+  sim.lastErupt=-1; sim.seed=seed;
+  heat.fill(0); rocked.fill(0);
+  sim.minRock=COLS; sim.maxRock=-1;
+  const fork=new Rng(seed).fork('fork');
+  sim.spill=fork.chance(0.75); // fork choice at the crater: back-flank spill or not
+  const R=branches[0], L=branches[1];
+  R.front=0; R.timer=0; R.active=true;
+  L.front=0; L.timer=0; L.active=sim.spill;
+  // --- slice 2b: villagers --- re-init everyone to home positions
+  vrng=new Rng(seed).fork('villagers');
+  evacuating=false;
+  for(let i=0;i<VILLAGERS.length;i++){
+    vx[i]=VILLAGERS[i].x; vdir[i]=1; vstate[i]=0; vtimer[i]=0;
+  }
+  for(let i=0;i<ANIMALS.length;i++){
+    ax[i]=ANIMALS[i].x; adir[i]=1; astate[i]=0; atimer[i]=0;
+  }
+  for(let i=0;i<BIRDS.length;i++){
+    bx[i]=BIRDS[i].x; by[i]=BIRDS[i].y; bmode[i]=0;
+  }
+  hstate.fill(0); hprog.fill(0);
+  tstate.fill(0); tprog.fill(0);
+  rec.active=false; rec.delay=0; rec.ruinsTotal=0; rec.scorchedTotal=0;
+  rec.rebuildIdx=-1; rec.replantIdx=-1; rec.rebuildT=0; rec.replantT=0; rec.done=false;
+  // --- slice 2a: walls + trucks --- clear walls, restore terrain, re-trace
+  wstate.fill(0); wpool.fill(0); wallsBuilt=0;
+  for(let i=0;i<WALL_SLOTS.length;i++) TERRAIN[WALL_SLOTS[i]]=TERRAIN_BASE[WALL_SLOTS[i]];
+  retrace();
+  truck.x=TRUCKS.base; truck.dir=1; truck.mode=0; truck.timer=0;
+  fxT.fill(-9999); fxNext=0; fxSeed=1;
+}
+
+function erupt(){
+  sim.volume+=BURST;
+  sim.windowTicks=WINDOW_TICKS;
+  sim.ventFlash=1;
+  sim.lastErupt=sim.tick;
+  fxSpawn();
+  // fresh lava is immediately visible at the vent (clarity: effect within ~1 s)
+  heat[VENT]=1;
+  if(!rocked[VENT]){rocked[VENT]=1;}
+  if(VENT<sim.minRock)sim.minRock=VENT;
+  if(VENT>sim.maxRock)sim.maxRock=VENT;
+}
+
+// --- slice 2a: walls --- re-trace both flanks after terrain changes.
+// Branch routes are preallocated; re-trace writes into them in place so
+// nothing downstream is re-allocated (R10c). Front index clamps to the
+// new length (lava never retreats; a shorter route just ends sooner).
+function retrace(){
+  for(let bi=0;bi<2;bi++){
+    const b=branches[bi], r=traceRoute(b.route[0],bi===0?1:-1);
+    b.len=r.length;
+    for(let i=0;i<r.length;i++) b.route[i]=r[i];
+    if(b.front>b.len) b.front=b.len;
+  }
+}
+
+// BUILD WALLS: each click builds the next empty slot (fixed slots, design.md).
+// Clarity: the wall exists immediately on press (height bump + re-trace).
+function buildWall(){
+  for(let i=0;i<WALL_SLOTS.length;i++){
+    const c=WALL_SLOTS[i];
+    if(!wstate[c]){
+      wstate[c]=1; wallsBuilt++;
+      TERRAIN[c]=TERRAIN_BASE[c]+WALL_H; // local height bump
+      retrace();
+      return c;
+    }
+  }
+  return -1; // all slots built
+}
+
+// --- slice 2a: firetrucks --- SEND FIRETRUCKS: dispatch from the village base.
+// Clarity: the truck starts moving immediately on press (mode leaves idle).
+// If it is already out, the press is a friendly no-op (it keeps working).
+function sendTrucks(){
+  if(truck.mode===0&&lavaFront()>=0){ // no danger: trucks stay at base
+    truck.mode=1; truck.timer=0;
+    truck.dir=lavaFront()>=truck.x?1:-1;
+  }
+}
+
+// --- slice 2b: evacuation --- GO TO SAFETY: island-wide evacuation, latched.
+// Clarity: within 1 s (10 ticks) every walker's heading flips toward the hill.
+function goSafety(){
+  evacuating=true;
+  for(let i=0;i<VILLAGERS.length;i++){
+    if(vstate[i]!==3){ vstate[i]=2; vdir[i]=SAFE_HILL_C>=vx[i]?1:-1; }
+  }
+  for(let i=0;i<ANIMALS.length;i++){
+    if(astate[i]!==3){ astate[i]=2; adir[i]=SAFE_HILL_C>=ax[i]?1:-1; }
+  }
+  for(let i=0;i<BIRDS.length;i++){ bmode[i]=1; } // birds lift/scatter toward hill sky
+}
+const SAFE_HILL_C=(SAFE_LO+SAFE_HI)/2; // 56 — walk target column
+
+// leading edge of the flow: the rightmost hot-lava column, or -1 if none.
+// (Danger comes from the advancing front, not the cooling tail.) No allocations.
+function lavaFront(){
+  if(sim.maxRock<0) return -1;
+  for(let i=sim.maxRock;i>=sim.minRock;i--){
+    if(rocked[i]&&heat[i]>ROCK_HEAT) return i;
+  }
+  return -1;
+}
+
+// --- slice 2a: firetruck --- spray solidifies a few hot cells at the front
+// (early cooling): heat pushed below ROCK_HEAT reads as dark rock. No alloc.
+function solidifyFront(){
+  const front=lavaFront();
+  if(front<0) return;
+  let done=0;
+  for(let c=front;c>=sim.minRock&&done<TRUCKS.solidifyLen;c--){
+    if(rocked[c]&&heat[c]>ROCK_HEAT){ heat[c]=ROCK_HEAT*0.5; done++; }
+  }
+}
+
+// fixed-step update — no allocations in this hot path (R10c)
+function stepSim(){
+  const s=sim;
+  s.tick++;
+  if(s.windowTicks>0){ s.windowTicks--; s.volume+=TRICKLE; }
+  if(s.ventFlash>0){ s.ventFlash-=0.1; if(s.ventFlash<0)s.ventFlash=0; }
+  for(let bi=0;bi<2;bi++){
+    const b=branches[bi];
+    if(!b.active) continue;
+    b.timer++;
+    // --- slice 2a: walls --- pool before a wall, then spill around it.
+    // When the front's next route step JUMPS over a walled column
+    // (traceRoute skips walls), lava pools at the wall's base for
+    // WALL_POOL_TICKS (visible glow in render) and the front holds —
+    // then the wall's column is kissed (rocked) and the flow continues
+    // around it. Walls slow, never stop. Once kissed, no re-pool.
+    if(b.front<b.len&&b.front>0){
+      const prev=b.route[b.front-1], next=b.route[b.front];
+      if(next-prev===2&&wstate[prev+1]&&!rocked[prev+1]){
+        const w=prev+1;
+        wpool[w]++;
+        if(wpool[w]>=WALL_POOL_TICKS){
+          wpool[w]=0;
+          heat[w]=1; rocked[w]=1;      // lava kisses the wall's base
+          if(w<s.minRock)s.minRock=w;
+          if(w>s.maxRock)s.maxRock=w;
+          s.volume-=1; b.timer=0;      // next tick the main advance continues around
+        }
+        continue;                      // front holds at the wall while pooling
+      }
+    }
+    if(b.timer>=b.period&&s.volume>=1&&b.front<b.len){
+      const cell=b.route[b.front];
+      heat[cell]=1; rocked[cell]=1;
+      if(cell<s.minRock)s.minRock=cell;
+      if(cell>s.maxRock)s.maxRock=cell;
+      b.front++; s.volume-=1; b.timer=0;
+    }
+  }
+  // --- slice 2a: firetruck --- state machine (one entity, no allocations).
+  // 1 driving -> 2 spraying at the flow -> 3 returning on timer -> 0 idle.
+  if(truck.mode===1){
+    const front=lavaFront();
+    const target=front>=0?front:VENT;      // no flow yet: waits near the vent path
+    truck.dir=target>=truck.x?1:-1;
+    truck.x+=truck.dir*TRUCKS.speed;
+    if((truck.dir>0&&truck.x>=target-1)||(truck.dir<0&&truck.x<=target+1)){
+      truck.x=truck.dir>0?target-1:target+1; truck.mode=2; truck.timer=0;
+    }
+  }else if(truck.mode===2){
+    truck.timer++;
+    if(truck.timer%10===0) solidifyFront();   // one spray pulse per second
+    if(truck.timer>=TRUCKS.sprayTicks){ truck.mode=3; truck.timer=0; }
+  }else if(truck.mode===3){
+    truck.timer++;
+    truck.dir=TRUCKS.base>=truck.x?1:-1;
+    truck.x+=truck.dir*TRUCKS.speed;
+    if((truck.dir>0&&truck.x>=TRUCKS.base)||(truck.dir<0&&truck.x<=TRUCKS.base)){
+      truck.x=TRUCKS.base; truck.mode=0; truck.timer=0;
+    }
+  }
+  for(let i=s.minRock;i<=s.maxRock;i++){
+    if(rocked[i]&&heat[i]>0){
+      const h=heat[i]-COOL_RATE;
+      heat[i]=h>0?h:0;
+    }
+  }
+  // --- slice 2b: villagers --- walker update (villagers + animals, shared logic)
+  const front=lavaFront();
+  for(let i=0;i<VILLAGERS.length;i++) updateWalker(vx,vdir,vstate,vtimer,i,front);
+  for(let i=0;i<ANIMALS.length;i++) updateWalker(ax,adir,astate,atimer,i,front);
+  // birds: ambient bob; scattered -> drift toward hill sky; returning -> gather
+  for(let i=0;i<BIRDS.length;i++){
+    if(bmode[i]===1||bmode[i]===2){
+      const tx=colX(SAFE_HILL_C)+((i%2)?90:-90), ty=90+(i%3)*22;
+      bx[i]+=(tx-bx[i])*0.02; by[i]+=(ty-by[i])*0.02;
+    }else{
+      bx[i]+=Math.sin((s.tick+BIRDS[i].ph*30)*0.05)*0.6;
+      by[i]+=Math.cos((s.tick+BIRDS[i].ph*30)*0.07)*0.4;
+    }
+  }
+  // --- slice 2b: recovery --- house damage pass
+  for(let i=0;i<HOUSES.length;i++){
+    const hs=HOUSES[i], c0=hs.c, c1=hs.c+hs.w-1;
+    if(hstate[i]===0||hstate[i]===1){ // intact or burning: a direct hit still crushes it
+      let hit=false;
+      for(let c=c0;c<=c1&&!hit;c++) if(rocked[c]&&heat[c]>ROCK_HEAT) hit=true;
+      if(hit){
+        if(hstate[i]!==2){ hstate[i]=2; hprog[i]=0; rec.ruinsTotal++; }
+        continue;
+      }
+      if(hstate[i]===1){
+        // steady small blaze, self-extinguishes on its own timer
+        hprog[i]--;
+        if(hprog[i]<=0){ hstate[i]=0; hprog[i]=0; }
+      }else{
+        // nearby pass: hot lava within 2 cols of the footprint -> may catch fire
+        let near=false;
+        for(let c=c0-2;c<=c1+2&&!near;c++){
+          if(c>=0&&c<COLS&&rocked[c]&&heat[c]>ROCK_HEAT) near=true;
+        }
+        if(near&&vrng.chance(0.5)){ hstate[i]=1; hprog[i]=FIRE_TICKS; }
+      }
+    }
+  }
+  // tree scorch: hot lava within 1 col of a tree -> scorched (steady, non-graphic)
+  for(let i=0;i<TREES.length;i++){
+    if(tstate[i]===0){
+      const c=TREES[i].c;
+      let near=false;
+      for(let d=-1;d<=1&&!near;d++){
+        const cc=c+d;
+        if(cc>=0&&cc<COLS&&rocked[cc]&&heat[cc]>ROCK_HEAT) near=true;
+      }
+      if(near){ tstate[i]=1; rec.scorchedTotal++; }
+    }
+  }
+  // --- slice 2b: recovery --- loop: lava cooled + everyone safe (or danger passed) -> rebuild + replant
+  const anyHot=hotLava();
+  const allSafe=allOnHill();
+  const dangerPassed=s.lastErupt>=0&&!anyHot&&(s.tick-s.lastErupt)>COOL_TICKS+50;
+  if(!rec.active&&!rec.done&&s.lastErupt>=0&&!anyHot&&(allSafe||dangerPassed)){
+    if(rec.delay<RECOVERY_DELAY) rec.delay++;
+    else rec.active=true;
+  }else if(!rec.active&&!rec.done){
+    rec.delay=0;
+  }
+  if(rec.active&&!rec.done){
+    // construction vehicles rebuild ruins one at a time (visible progress)
+    if(rec.rebuildIdx<0){
+      for(let i=0;i<HOUSES.length;i++){
+        if(hstate[i]===2){ rec.rebuildIdx=i; rec.rebuildT=0; break; }
+      }
+    }
+    if(rec.rebuildIdx>=0){
+      rec.rebuildT++;
+      if(rec.rebuildT>=REBUILD_TICKS){
+        hstate[rec.rebuildIdx]=0; hprog[rec.rebuildIdx]=0;
+        rec.ruinsTotal--; rec.rebuildIdx=-1; rec.rebuildT=0;
+      }
+    }
+    // tractors replant scorched jungle one tree at a time
+    if(rec.replantIdx<0){
+      for(let i=0;i<TREES.length;i++){
+        if(tstate[i]===1){ rec.replantIdx=i; rec.replantT=0; break; }
+      }
+    }
+    if(rec.replantIdx>=0){
+      rec.replantT++;
+      if(rec.replantT>=REPLANT_TICKS){
+        tstate[rec.replantIdx]=0; tprog[rec.replantIdx]=0;
+        rec.scorchedTotal--; rec.replantIdx=-1; rec.replantT=0;
+      }
+    }
+    // birds return once the ground work is done
+    if(rec.ruinsTotal<=0&&rec.scorchedTotal<=0){
+      for(let i=0;i<BIRDS.length;i++) bmode[i]=2;
+      rec.done=true; rec.active=false;
+    }
+  }
+}
+
+// hot lava anywhere? (no allocations)
+function hotLava(){
+  for(let i=sim.minRock;i<=sim.maxRock;i++){
+    if(rocked[i]&&heat[i]>ROCK_HEAT) return true;
+  }
+  return false;
+}
+// everyone (villagers + animals) inside the safe hill zone?
+function allOnHill(){
+  for(let i=0;i<VILLAGERS.length;i++){
+    if(vx[i]<SAFE_LO||vx[i]>SAFE_HI+1) return false;
+  }
+  for(let i=0;i<ANIMALS.length;i++){
+    if(ax[i]<SAFE_LO||ax[i]>SAFE_HI+1) return false;
+  }
+  return true;
+}
+
+// shared walker step: calm purposeful movement, never panic (gentle tone).
+// state 0 wander: idle drift near home. 1 flee: walk away from lava front.
+// 2 evacuate: walk toward safe hill. 3 safe: at the hill, small idle shuffle.
+function updateWalker(x,dir,st,tm,i,front){
+  if(st[i]===3) return; // safe: settled on the hill
+  if(st[i]===0){
+    // auto-escape: lava front within danger radius -> calm walk away (no panic)
+    if(front>=0){
+      const d=front-x[i];
+      if(Math.abs(d)<DANGER_R){
+        st[i]=1; dir[i]=d>0?-1:1; tm[i]=0;
+      }
+    }
+    if(st[i]===0){
+      tm[i]++;
+      if(tm[i]>=WANDER_TURN){
+        tm[i]=0;
+        const r=vrng.next();
+        dir[i]=r<0.4?-1:(r<0.8?1:0);
+        // stay near home
+        if(x[i]<WALKER_HOME(x,i)-2) dir[i]=1;
+        if(x[i]>WALKER_HOME(x,i)+2) dir[i]=-1;
+      }
+      x[i]+=dir[i]*WANDER_SPEED;
+      if(x[i]<1)x[i]=1; if(x[i]>COLS-2)x[i]=COLS-2;
+      return;
+    }
+  }
+  if(st[i]===1){
+    // fleeing: keep away from the front; if evacuation is latched, upgrade to it
+    if(evacuating){ st[i]=2; dir[i]=SAFE_HILL_C>=x[i]?1:-1; }
+    else{
+      x[i]+=dir[i]*FLEE_SPEED;
+      tm[i]++;
+      if(tm[i]>60){ st[i]=0; tm[i]=0; } // danger passed: settle back
+    }
+  }
+  if(st[i]===2){
+    x[i]+=dir[i]*FLEE_SPEED;
+    if((dir[i]>0&&x[i]>=SAFE_HILL_C)||(dir[i]<0&&x[i]<=SAFE_HILL_C)){
+      x[i]=SAFE_HILL_C+((i%3)-1)*0.8; // spread out on the hill top
+      st[i]=3;
+    }
+  }
+}
+// home column for a walker: villagers and animals share the update but have
+// separate home tables — dispatch by which x-array is passed (no closures).
+function WALKER_HOME(x,i){
+  if(x===ax) return ANIMALS[i].home;
+  return VILLAGERS[i].home;
+}
+
+function state(){
+  const R=branches[0], L=branches[1];
+  return {tick:sim.tick, volume:sim.volume, windowTicks:sim.windowTicks,
+    ventFlash:sim.ventFlash, lastErupt:sim.lastErupt, spill:sim.spill,
+    minRock:sim.minRock, maxRock:sim.maxRock,
+    heat:Array.from(heat), rocked:Array.from(rocked),
+    branches:[{active:R.active,front:R.front,len:R.len},
+             {active:L.active,front:L.front,len:L.len}],
+    // --- slice 2b: villagers --- snapshot for smoke + determinism compare
+    vx:Array.from(vx), vstate:Array.from(vstate),
+    ax:Array.from(ax), astate:Array.from(astate),
+    hstate:Array.from(hstate), tstate:Array.from(tstate),
+    evacuating, recovery:{active:rec.active,done:rec.done,
+      ruins:rec.ruinsTotal,scorched:rec.scorchedTotal},
+    // --- slice 2a: walls + trucks --- snapshot for S7-S10 + determinism
+    walls:Array.from(wstate), wallsBuilt,
+    truck:{x:truck.x,dir:truck.dir,mode:truck.mode,timer:truck.timer}};
+}
+// ---- render (browser only; sim never calls into this) ----
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+const btnErupt=document.getElementById('btn-erupt');
+const SKY='#8ED6F0', SEA='#3FA7D6', SAND='#EFD9A0';
+const GRASS=['#3FA34D','#2E7D32'], DIRT='#7A5230', ROCK='#4A4A55', ROCKD='#33333D';
+const LAVA_H='#FFD23F', LAVA='#FF7A1A', LAVA_D='#C43E00', CRUST='#8A2E00';
+const HILL='#F2C94C', HILLSIG='#1E5C40';
+
+function colX(c){return c*COL_W;}
+function groundY(c){return H-TERRAIN[c];}
+
+function draw(){
+  const ft=sim.tick+(acc/STEP_MS), since=sim.lastErupt>=0?ft-sim.lastErupt:99;
+  // sky
+  ctx.setTransform(1,0,0,1,0,0);
+  ctx.fillStyle=SKY; ctx.fillRect(0,0,W,H);
+  if(since<3) ctx.setTransform(1,0,0,1,Math.sin(since*9)*2*(1-since/3),0); // tiny gentle wobble
+  // clouds
+  ctx.fillStyle='#FFFFFF';
+  for(let i=0;i<CLOUDS.length;i++){
+    const cl=CLOUDS[i];
+    ctx.beginPath(); ctx.arc(cl.x,cl.y,cl.r,0,7); ctx.fill();
+    ctx.beginPath(); ctx.arc(cl.x+cl.r*0.9,cl.y+6,cl.r*0.7,0,7); ctx.fill();
+  }
+  // sea + beach
+  ctx.fillStyle=SEA; ctx.fillRect(0,H-40,W,40);
+  ctx.fillStyle=SAND; ctx.fillRect(0,H-52,W,12);
+  // terrain columns
+  for(let c=0;c<COLS;c++){
+    const x=colX(c), gy=groundY(c);
+    ctx.fillStyle=DIRT; ctx.fillRect(x,gy,COL_W,H-40-gy);
+    ctx.fillStyle=GRASS[0]; ctx.fillRect(x,gy,COL_W,6);
+    ctx.fillStyle=GRASS[1]; ctx.fillRect(x,gy+6,COL_W,4);
+  }
+  // volcano cone shading + crater
+  ctx.fillStyle='#5C4A3D';
+  ctx.beginPath();
+  ctx.moveTo(colX(0),groundY(0));
+  ctx.lineTo(colX(VENT),groundY(VENT)-14);
+  ctx.lineTo(colX(11),groundY(11));
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#4A3B30';
+  ctx.beginPath();
+  ctx.moveTo(colX(VENT),groundY(VENT)-14);
+  ctx.lineTo(colX(11),groundY(11));
+  ctx.lineTo(colX(VENT)+COL_W,groundY(VENT)-14);
+  ctx.closePath(); ctx.fill();
+  // lava at vent (glow when flashing)
+  const ventGlow=sim.ventFlash>0?sim.ventFlash:0;
+  ctx.fillStyle=ventGlow>0?LAVA_H:LAVA;
+  ctx.fillRect(colX(VENT)-6,groundY(VENT)-16,COL_W+12,14);
+  if(ventGlow>0){
+    ctx.fillStyle='rgba(255,210,63,'+(ventGlow*0.5).toFixed(2)+')';
+    ctx.beginPath(); ctx.arc(colX(VENT)+COL_W/2,groundY(VENT)-10,26+ventGlow*14,0,7); ctx.fill();
+  }
+  drawFx(ft,since);
+  // lava / cooled rock overlay on touched cells
+  for(let c=sim.minRock;c<=sim.maxRock;c++){
+    if(!rocked[c]) continue;
+    const x=colX(c), gy=groundY(c), h=heat[c];
+    if(h>ROCK_HEAT){
+      // glowing head: fresh lava; crust toward the cooling tail
+      const t=h; // 1 fresh -> 0 cold
+      ctx.fillStyle=t>0.66?LAVA:(t>0.33?LAVA_D:CRUST);
+      ctx.fillRect(x,gy-8,COL_W,10);
+      if(t>0.66){ ctx.fillStyle=LAVA_H; ctx.fillRect(x+4,gy-6,COL_W-8,4); }
+    }else{
+      ctx.fillStyle=ROCK; ctx.fillRect(x,gy-6,COL_W,8);
+      ctx.fillStyle=ROCKD; ctx.fillRect(x,gy-6,COL_W,2);
+    }
+  }
+  // --- slice 2a: walls --- stone-block barriers at fixed slots (distinct
+  // silhouette: stacked blocks with a cap, taller than the lava overlay)
+  for(let i=0;i<WALL_SLOTS.length;i++){
+    const c=WALL_SLOTS[i];
+    if(!wstate[c]) continue;
+    const x=colX(c), gy=groundY(c);
+    ctx.save(); ctx.translate(x+COL_W/2,gy); ctx.scale(S,S); ctx.translate(-x-COL_W/2,-gy);
+    ctx.strokeStyle='#4A4A55'; ctx.lineWidth=2; ctx.strokeRect(x-2,gy-30,COL_W+4,30);
+    ctx.fillStyle='#9A9AA5'; ctx.fillRect(x-2,gy-30,COL_W+4,30);   // body
+    ctx.fillStyle='#B8B8C2'; ctx.fillRect(x-2,gy-30,COL_W+4,6);     // cap
+    ctx.fillStyle='#6E6E78'; ctx.fillRect(x+2,gy-22,4,14);          // block seams
+    ctx.fillRect(x+12,gy-22,4,14);
+    // pooled lava glow against the wall while the flow presses on it
+    if(wpool[c]>0){
+      ctx.fillStyle=LAVA_H;
+      ctx.fillRect(x-4,gy-10,4,8); ctx.fillRect(x+COL_W,gy-10,4,8);
+    }
+    ctx.restore();
+  }
+  // --- slice 2a: firetruck --- friendly truck sprite + spray while spraying
+  {
+    const px=colX(truck.x)+COL_W/2, gy=groundY(Math.round(truck.x));
+    ctx.save(); ctx.translate(px,gy); ctx.scale(S,S); ctx.translate(-px,-gy);
+    ctx.fillStyle='#5A1A14'; ctx.fillRect(px-16,gy-18,32,14);        // outline
+    ctx.fillStyle='#D9453B'; ctx.fillRect(px-14,gy-16,28,10);       // body
+    ctx.fillStyle='#FFF2D9'; ctx.fillRect(px-8,gy-24,12,8);          // cab
+    ctx.fillStyle='#2A2A33';
+    ctx.fillRect(px-10,gy-4,6,6); ctx.fillRect(px+4,gy-4,6,6);       // wheels
+    if(truck.mode===2){ // soft water spray toward the flow (no alloc)
+      ctx.fillStyle='rgba(46,134,222,0.7)';
+      for(let k=0;k<7;k++){
+        const sy=gy-18-k*3+(k*k*0.4), sx=px+(truck.dir>0?14:-14)+k*4*truck.dir;
+        ctx.fillRect(sx,sy,5,4);
+      }
+    }
+    ctx.restore();
+  }
+  // trees (jungle) — slice 2b: scorched trees draw bare, replanting draws a sapling
+  for(let i=0;i<TREES.length;i++){
+    const t=TREES[i], x=colX(t.c)+COL_W/2, gy=groundY(t.c), ts=tstate[i];
+    ctx.save(); ctx.translate(x,gy); ctx.scale(S,S); ctx.translate(-x,-gy);
+    ctx.fillStyle='#6B4226'; ctx.fillRect(x-3,gy-t.h*0.4,6,t.h*0.4);
+    if(ts===1){ // scorched: bare trunk, no canopy (non-graphic)
+      ctx.fillStyle='#4A4A55';
+      ctx.beginPath(); ctx.arc(x,gy-t.h*0.55,t.h*0.18,0,7); ctx.fill();
+    }else{
+      ctx.fillStyle='#2E7D32';
+      ctx.beginPath(); ctx.arc(x,gy-t.h*0.55,t.h*0.42,0,7); ctx.fill();
+      ctx.fillStyle='#3FA34D';
+      ctx.beginPath(); ctx.arc(x-t.h*0.2,gy-t.h*0.7,t.h*0.3,0,7); ctx.fill();
+    }
+    ctx.restore();
+  }
+  // houses (village) — slice 2b states: intact / burning / ruin / rebuilding
+  for(let i=0;i<HOUSES.length;i++){
+    const hs=HOUSES[i], x=colX(hs.c), gy=groundY(hs.c+hs.w-1);
+    const w=hs.w*COL_W-6, st=hstate[i], cx=x+w/2+3;
+    ctx.save(); ctx.translate(cx,gy); ctx.scale(S,S); ctx.translate(-cx,-gy);
+    if(st===2){ // ruin: low rubble mound, safe and non-graphic
+      ctx.fillStyle='#B8A88F'; ctx.fillRect(x+3,gy-10,w,10);
+      ctx.fillStyle='#8F8271'; ctx.fillRect(x+8,gy-14,w*0.4,4);
+      ctx.fillRect(x+w*0.6,gy-12,w*0.3,3);
+    }else{
+      if(st===3){ // rebuilding: scaffold + rising frame (progress in hprog)
+        const p=hprog[i];
+        ctx.fillStyle='#C9B48A'; ctx.fillRect(x+3,gy-34*p,w,34*p);
+        ctx.fillStyle='#8F8271'; ctx.fillRect(x+3,gy-34,w,2);
+      }else{
+        ctx.fillStyle='#5A4636'; ctx.fillRect(x+1,gy-36,w+4,36); ctx.fillStyle='#F4E9D4'; ctx.fillRect(x+3,gy-34,w,34);
+      }
+      ctx.fillStyle='#C0392B';
+      ctx.beginPath(); ctx.moveTo(x,gy-34); ctx.lineTo(x+w/2+3,gy-52); ctx.lineTo(x+w+6,gy-34); ctx.closePath(); ctx.fill();
+      ctx.fillStyle='#7A5230'; ctx.fillRect(x+w/2-4,gy-18,10,18);
+      if(st===1){ // small steady stylized blaze on the roof — no spread, self-out
+        ctx.fillStyle='#FF9E2C';
+        ctx.beginPath(); ctx.arc(x+w/2+3,gy-56,7,0,7); ctx.fill();
+        ctx.fillStyle='#FFD23F';
+        ctx.beginPath(); ctx.arc(x+w/2+3,gy-58,4,0,7); ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+  // --- slice 2b: villagers --- draw walkers (villagers + animals)
+  for(let i=0;i<VILLAGERS.length;i++) drawWalker(vx[i],vdir[i],vstate[i],i,0);
+  for(let i=0;i<ANIMALS.length;i++) drawWalker(ax[i],adir[i],astate[i],i,1);
+  // birds
+  for(let i=0;i<BIRDS.length;i++){
+    ctx.fillStyle=bmode[i]===0?'#E85D75':'#F2C94C';
+    const flap=Math.sin(sim.tick*0.3+BIRDS[i].ph)*3;
+    ctx.beginPath();
+    ctx.moveTo(bx[i]-7*S,by[i]+flap*S); ctx.lineTo(bx[i],by[i]-2*S); ctx.lineTo(bx[i]+7*S,by[i]+flap*S);
+    ctx.closePath(); ctx.fill();
+  }
+  // safe hill + sign
+  ctx.fillStyle=HILL;
+  ctx.beginPath();
+  ctx.moveTo(colX(54),groundY(54));
+  ctx.lineTo(colX(56),groundY(56)-26);
+  ctx.lineTo(colX(58),groundY(58));
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle=HILLSIG; ctx.fillRect(colX(56)-2,groundY(56)-58,4,34);
+  ctx.fillStyle='#2E7D32'; ctx.fillRect(colX(56)-16,groundY(56)-58,32,16);
+  ctx.fillStyle='#FFFFFF'; ctx.fillRect(colX(56)-9,groundY(56)-53,6,6);
+  ctx.fillRect(colX(56)+1,groundY(56)-53,6,6);
+  // countdown bar (no numbers): shows the eruption window draining
+  if(sim.windowTicks>0){
+    const bw=220, bx=W/2-bw/2, by=18;
+    ctx.fillStyle='#1E5C40'; ctx.fillRect(bx-4,by-4,bw+8,20);
+    ctx.fillStyle='#FFF2D9'; ctx.fillRect(bx,by,bw,12);
+    ctx.fillStyle='#FF7A1A'; ctx.fillRect(bx,by,bw*sim.windowTicks/WINDOW_TICKS,12);
+  }
+  ctx.setTransform(1,0,0,1,0,0);
+  if(since<5){ // warm screen tint, fades over 0.5 s
+    ctx.globalAlpha=0.28*(1-since/5); ctx.fillStyle='#FFB347'; ctx.fillRect(0,0,W,H); ctx.globalAlpha=1;
+  }
+}
+
+// --- scale-up: eruption fx --- radial vent flash + ballistic embers (no alloc)
+function drawFx(ft,since){
+  const vx0=colX(VENT)+COL_W/2, vy0=groundY(VENT)-12;
+  if(since<6){
+    const a=1-since/6;
+    ctx.globalAlpha=a*0.45; ctx.fillStyle='#FFF2B0';
+    ctx.beginPath(); ctx.arc(vx0,vy0,40+since*22,0,7); ctx.fill();
+    ctx.globalAlpha=a*0.8; ctx.fillStyle='#FFD23F';
+    ctx.beginPath(); ctx.arc(vx0,vy0,18+since*8,0,7); ctx.fill();
+    ctx.strokeStyle='#FFF2D9'; ctx.lineWidth=4;
+    for(let k=0;k<8;k++){ // star rays
+      const an=k*0.785+0.3, r0=24+since*6, r1=50+since*20;
+      ctx.beginPath(); ctx.moveTo(vx0+Math.cos(an)*r0,vy0-Math.abs(Math.sin(an))*r0);
+      ctx.lineTo(vx0+Math.cos(an)*r1,vy0-Math.abs(Math.sin(an))*r1); ctx.stroke();
+    }
+    ctx.globalAlpha=1;
+  }
+  for(let j=0;j<FX_N;j++){
+    const t=ft-fxT[j];
+    if(t<0||t>FX_LIFE) continue;
+    const x=vx0+fxVX[j]*t, y=vy0+fxVY[j]*t+0.5*FX_G*t*t;
+    const a=1-t/FX_LIFE;
+    ctx.globalAlpha=a; ctx.fillStyle=LAVA_D;
+    ctx.beginPath(); ctx.arc(x,y,8,0,7); ctx.fill();
+    ctx.fillStyle=LAVA; ctx.beginPath(); ctx.arc(x,y,6,0,7); ctx.fill();
+    ctx.fillStyle=LAVA_H; ctx.beginPath(); ctx.arc(x-1,y-1,3,0,7); ctx.fill();
+  }
+  ctx.globalAlpha=1;
+}
+
+// --- slice 2b: villagers --- friendly pixel walkers (no per-frame alloc)
+function drawWalker(x,dir,st,i,kind){
+  const px=colX(x)+COL_W/2, gy=H-TERRAIN_BASE[Math.round(x)]; // walkers ignore wall bumps
+  const bob=st===1||st===2?Math.sin(sim.tick*0.4+i)*1.5:0; // calm walk bob
+  ctx.save(); ctx.translate(px,gy); ctx.scale(S,S); ctx.translate(-px,-gy);
+  ctx.fillStyle='#2A2A33'; // dark outline silhouette for readability
+  if(kind===0) ctx.fillRect(px-7,gy-18+bob,14,22); else ctx.fillRect(px-8,gy-11+bob,16,15);
+  if(kind===0){ // villager: round head, simple body
+    ctx.fillStyle='#F4C542'; ctx.fillRect(px-5,gy-16+bob,10,10);   // head
+    ctx.fillStyle='#E85D75'; ctx.fillRect(px-6,gy-6+bob,12,6);      // body
+    ctx.fillStyle='#4A3B30'; ctx.fillRect(px-5,gy+bob,4,4); ctx.fillRect(px+1,gy+bob,4,4); // feet
+  }else{ // animal: little four-legged friend peeking
+    ctx.fillStyle='#B4713D'; ctx.fillRect(px-7,gy-10+bob,14,8);     // body
+    ctx.fillStyle='#8F5A2B'; ctx.fillRect(px+(dir>=0?5:-9),gy-16+bob,6,7); // head
+    ctx.fillStyle='#4A3B30'; ctx.fillRect(px-6,gy+bob,3,4); ctx.fillRect(px+3,gy+bob,3,4);
+  }
+  ctx.restore();
+}
+
+// ---- boot ----
+reset('volcano-village');
+btnErupt.addEventListener('click',()=>{erupt();});
+const btnSafe=document.getElementById('btn-safe');
+btnSafe.addEventListener('click',()=>{goSafety();});
+// --- slice 2a: walls + trucks ---
+const btnWalls=document.getElementById('btn-walls');
+btnWalls.addEventListener('click',()=>{buildWall();});
+const btnTrucks=document.getElementById('btn-trucks');
+btnTrucks.addEventListener('click',()=>{sendTrucks();});
+
+let last=0, acc=0;
+function frame(t){
+  if(!last)last=t;
+  acc+=t-last; last=t;
+  while(acc>=STEP_MS){ stepSim(); acc-=STEP_MS; }
+  draw();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// headless hook (R10a): smoke drives reset/erupt/stepSim/state directly
+window.__GAME__={sim,branches,heat,rocked,TERRAIN,draw,reset,erupt,stepSim,state,
+  COLS,COL_W,STEP_MS,WINDOW_TICKS,BURST,TRICKLE,ADVANCE_TICKS,COOL_TICKS,ROCK_HEAT,VENT,
+  // --- slice 2b: villagers --- exports for S11-S15
+  VILLAGERS,ANIMALS,BIRDS,HOUSES,TREES,
+  vx,vstate,ax,astate,hstate,tstate,bmode,
+  goSafety,DANGER_R,SAFE_LO,SAFE_HI,SAFE_HILL_C,
+  FIRE_TICKS,REBUILD_TICKS,REPLANT_TICKS,RECOVERY_DELAY,
+  // --- slice 2a: walls + trucks --- exports for S7-S10
+  WALL_SLOTS,WALL_H,WALL_POOL_TICKS,TRUCKS,wstate,wpool,
+  buildWall,sendTrucks,truckRef:()=>({x:truck.x,dir:truck.dir,mode:truck.mode,timer:truck.timer}),
+  wallsBuiltRef:()=>wallsBuilt,
+  evacRef:()=>evacuating, recRef:()=>({active:rec.active,done:rec.done,
+    ruins:rec.ruinsTotal,scorched:rec.scorchedTotal})};
+})();
+</script></body></html>
