@@ -12,25 +12,44 @@ village rebuilds afterward.
 
 Screenshots: shots/ — 10 JPEGs (01-idle … 08-helpers-build, 09-lava-flow, 10-embers), regenerate with `node shots/capture.mjs`.
 
-**Scale-up pass:** cone peak lowered 500 → 320 px; all sprites drawn 1.8× with outlines; ERUPT now fires a vent flash, 12 lava-bomb embers (48-slot render-side pool) and a 0.5 s warm tint. See `PLAN-SCALEUP.md`.
+**Pixel art (2026-11-27):** the game now renders true pixel art: a 320×180 back buffer scaled ×4 nearest-neighbour, a fixed 32-colour palette, sprites authored as code in `style/sprites.px.js`, and lava/embers drawn as 1 px palette rects with a Bayer-dithered glow. The brightest colour (`#fff6c8`) belongs to lava only. See `PLAN-PIXEL-ART.md`.
+
+**Scale-up pass (superseded by pixel art):** cone peak lowered 500 → 320 px; all sprites drawn 1.8× with outlines; ERUPT now fires a vent flash, 12 lava-bomb embers (48-slot render-side pool) and a 0.5 s warm tint. See `PLAN-SCALEUP.md`.
 
 ## Files
 
-- `index.html` — the game. Inline script, Canvas 2D, no dependencies, no build
-  step. ~42.0 KB. Loads `lava-fx.js` with a relative `<script src>`.
-- `lava-fx.js` — render-only lava fx (~6.1 KB, classic script, `window.LavaFX`):
-  molten bands scrolling downslope, glowing front tongue, crust with fading
-  cracks, wall pooling glow, and a 256-ember pool. It never writes sim state or
-  uses sim RNG. Without it the game falls back to the old flat lava.
+Multi-file static bundle (the 250 KB single-file cap is waived). Relative paths
+only; works from file:// and GitHub Pages with no server or build at runtime.
+
+- `index.html` — the game. Inline script, Canvas 2D, no dependencies (~43 KB).
+  Loads `sprites.js` then `lava-fx.js` with relative `<script src>`.
+- `sprites.js` — generated: the 22 PNGs in `sprites/` as data URIs
+  (`window.VVSprites`, ~7 KB). Data URIs keep the canvas readable under file://
+  and avoid image requests. Preloaded before the first `draw()`.
+- `sprites/*.png` — built sprite PNGs (22 files, ~5 KB total): sky backdrop,
+  houses + ruin, palm + burnt palm, bush, villagers (2 shirts × 2 frames),
+  goat (2 frames), bird, digger (2 poses), firetruck, wall, 3 button icons.
+- `lava-fx.js` — render-only lava fx (~7 KB, classic script, `window.LavaFX`):
+  heat ramp `h y M m C c` → cooled rock `R r`, scrolling 3-frame molten bands,
+  pulsing front tongue, wall pooling, Bayer halo, and a 256-ember pool. It
+  never writes sim state or uses sim RNG.
+- `style/sprites.px.js` — source of truth for all art (pxl DSL). `style/sample.html`
+  is the approved style sample; `style/build-sprites-js.mjs` regenerates `sprites.js`.
 - `smoke.mjs` — headless behavioral smoke harness (node:vm + DOM stub, drives
   the sim through `window.__GAME__`). Run: `node smoke.mjs`.
-- `PLAN-SLICE1.md` — slice 1 design doc: terrain, ERUPT, lava, cooling.
-- `PLAN-SLICE2A.md` — slice 2a design doc: walls and firetrucks.
-- `PLAN-SLICE2B.md` — slice 2b design doc: evacuation, houses, recovery.
-- `PLAN-HELPERS.md` — helpers: construction vehicles build walls, merged HELP! button.
-- `PLAN-SCALEUP.md` — visual scale-up: shorter cone, bigger art, eruption fx.
-- `PLAN-LAVA-FX.md` — procedural lava flow + embers plan (S21-S23).
 - `shots/capture.mjs` — reproducible Playwright screenshot capture (10 shots).
+- `shots/verify-pixels.mjs` — numeric pixel checks on the back buffer
+  (colour count, off-palette pixels, lava-is-brightest).
+- `PLAN-*.md` — design docs (slice 1, 2a, 2b, helpers, scale-up, lava fx, pixel art).
+- `PUBLISH-CHECKLIST.md` — files and copy commands for the public repo.
+
+Rebuild art:
+
+```
+/opt/homebrew/bin/node .agents/skills/pxl-pixel-art/bin/pxl.js build games/volcano-village/style/sprites.px.js --out <tmp> --no-preview
+# copy <tmp>/scenes/sky.png and the used <tmp>/sprites/*.png into sprites/, then
+node games/volcano-village/style/build-sprites-js.mjs
+```
 
 ## How it works
 
@@ -47,7 +66,7 @@ Screenshots: shots/ — 10 JPEGs (01-idle … 08-helpers-build, 09-lava-flow, 10
   click; a countdown bar (no numbers) drains while the window is open.
 - **Cooling:** each touched cell's heat decays from 1 to 0 over 9 s; below
   0.15 it renders as dark rock. Glowing head, cooling tail.
-- **HELP!** dispatches helpers. A yellow construction vehicle drives from the
+- **HELP!** dispatches helpers. A yellow digger drives from the
   village to a wall slot (3 fixed slots, columns 20, 32, 41; ahead of the lava
   front if it is flowing) and raises the wall over 1.5 s. Only a finished wall
   bumps the terrain so the lava re-traces around it. If the lava reaches the
@@ -64,9 +83,18 @@ Screenshots: shots/ — 10 JPEGs (01-idle … 08-helpers-build, 09-lava-flow, 10
 
 ## Controls
 
-- **ERUPT** — more clicks = larger, longer flow.
-- **HELP!** — helpers build a wall so the lava goes around, and spray the lava front until it turns to rock.
+- **ERUPT** (key: **Space**) — more clicks = larger, longer flow.
+- **HELP!** (key: **Right Shift**; Left Shift does nothing) — helpers build a wall so the lava goes around, and spray the lava front until it turns to rock.
 - **GO TO SAFETY** — move everyone to the safe hill.
+
+## The vent never stays stuck (PLAN-VENT.md)
+
+- **Boil-over:** if the village-side outlet has crusted over, ERUPT makes lava
+  bubble over the crater lip, wearing it down 4 px per event (12 px max), and
+  a fresh flow runs down the same route.
+- **Cap burst:** if both outlets are crusted, the vent is sealed. Each ERUPT
+  cracks and glows the cap and puffs smoke; on the 3rd click the cap bursts
+  into 8 fireballs that arc off-screen out to sea, then lava flows again.
 
 ## Smoke
 
@@ -74,11 +102,13 @@ Screenshots: shots/ — 10 JPEGs (01-idle … 08-helpers-build, 09-lava-flow, 10
 node smoke.mjs
 ```
 
-18 assertions (S0-S10, S9b, S11-S16), all passing. Slice 1 covers S0-S6 (labels, terrain,
+30 assertions (S0-S28 plus S9b), all passing. Slice 1 covers S0-S6 (labels, terrain,
 erupt, stepped flow, 10s stop, cooling, determinism). Slice 2a adds S7-S10
 (wall placement, lava goes around, truck dispatch, spray and return). Slice 2b
-adds S11–S15 (villagers, evacuation, house ruins/fire, recovery). S9b (no-lava
-trucks stay home) and S16 (draw() never throws) came from the 2026-11-27 review. The last line prints
+adds S11-S15 (villagers, evacuation, house ruins/fire, recovery). S9b and S16
+came from the 2026-11-27 review, S17-S20 from helpers, S21-S23 from lava fx, S24-S28 from the vent fix
+(no permanent seal, cap burst, boil-over, 20-cycle soak, keys).
+The pixel-art port changed no assertion. The last line prints
 `VOLCANO VILLAGE SMOKE OK`.
 
 ## Next
