@@ -14,6 +14,7 @@ button.big:active{transform:translateY(4px)}
 #btn-erupt{background:#e2481c;box-shadow:inset -4px -4px 0 #a3201c,inset 4px 4px 0 #ff8a1e,0 4px 0 #14101e}
 #btn-help{background:#3a6ad0;box-shadow:inset -4px -4px 0 #12304a,inset 4px 4px 0 #8fd3dc,0 4px 0 #14101e}
 #btn-safe{background:#2f7a3a;box-shadow:inset -4px -4px 0 #1f4a2e,inset 4px 4px 0 #a6e05a,0 4px 0 #14101e}
+#btn-rebuild{background:#c47a14;box-shadow:inset -4px -4px 0 #8a4a0c,inset 4px 4px 0 #ffd23f,0 4px 0 #14101e}
 button.big small.key{font-size:11px;letter-spacing:.05em;padding:2px 4px;background:#14101e;color:#f4b48a;text-shadow:none;align-self:flex-end;margin-bottom:-6px}
 button.inactive{opacity:.55;cursor:default}
 .tag{position:fixed;right:12px;top:10px;font-size:10px;color:#f4b48a;letter-spacing:.1em;pointer-events:none}.tag span{color:#ff8a1e}
@@ -24,6 +25,7 @@ button.inactive{opacity:.55;cursor:default}
 <button id="btn-erupt" class="big" aria-label="Erupt"><img data-s="icon_erupt" alt="">ERUPT<small class="key">Space</small></button>
 <button id="btn-help" class="big" aria-label="Send helpers"><img data-s="icon_help" alt="">HELP!<small class="key">R-Shift</small></button>
 <button id="btn-safe" class="big" aria-label="Go to safety"><img data-s="icon_safety" alt="">GO TO SAFETY</button>
+<button id="btn-rebuild" class="big inactive" aria-label="Rebuild">REBUILD<small class="key">R</small></button>
 </div>
 <script src="sprites.js"></script>
 <script src="lava-fx.js"></script>
@@ -210,13 +212,13 @@ const bx=new Float64Array(BIRDS.length), by=new Float64Array(BIRDS.length);
 const bmode=new Uint8Array(BIRDS.length);
 // Houses: 0 intact, 1 burning, 2 ruin, 3 rebuilding (progress in hprog).
 const hstate=new Uint8Array(HOUSES.length);
-const hprog=new Float64Array(HOUSES.length);      // fire timer / rebuild progress
+const hprog=new Float64Array(HOUSES.length);      // fire timer / rebuild ticks elapsed
 // Trees: 0 alive, 1 scorched, 2 replanting (progress in tprog).
 const tstate=new Uint8Array(TREES.length);
 const tprog=new Float64Array(TREES.length);
-// Recovery bookkeeping.
-const rec={active:false,delay:0,ruinsTotal:0,scorchedTotal:0,
-  rebuildIdx:-1,replantIdx:-1,rebuildT:0,replantT:0,done:false};
+// Recovery bookkeeping. REBUILD presses start jobs: a ruin goes hstate 2->3,
+// a scorched tree goes tstate 1->2; each job's elapsed ticks live in hprog/tprog.
+const rec={active:false,delay:0,ruinsTotal:0,scorchedTotal:0,done:false};
 let evacuating=false;      // GO TO SAFETY latched island-wide
 let vrng=null;             // forked sfc32 stream 'villagers' (R10a)
 // --- slice 2a: firetruck --- one preallocated entity, no closures (R10c).
@@ -271,7 +273,7 @@ function reset(seed){
   hstate.fill(0); hprog.fill(0);
   tstate.fill(0); tprog.fill(0);
   rec.active=false; rec.delay=0; rec.ruinsTotal=0; rec.scorchedTotal=0;
-  rec.rebuildIdx=-1; rec.replantIdx=-1; rec.rebuildT=0; rec.replantT=0; rec.done=false;
+  rec.done=false;
   // --- slice 2a: walls + trucks --- clear walls, restore terrain, re-trace
   wstate.fill(0); wpool.fill(0); wallsBuilt=0;
   for(let i=0;i<WALL_SLOTS.length;i++) TERRAIN[WALL_SLOTS[i]]=TERRAIN_BASE[WALL_SLOTS[i]];
@@ -591,13 +593,17 @@ function stepSim(){
   let ignited=false;   // --- helicopter --- trigger bookkeeping
   for(let i=0;i<HOUSES.length;i++){
     const hs=HOUSES[i], c0=hs.c, c1=hs.c+hs.w-1;
-    if(hstate[i]===0||hstate[i]===1){ // intact or burning: a direct hit still crushes it
+    if(hstate[i]!==2){ // intact, burning or rebuilding: a direct hit still crushes it
       let hit=false;
       for(let c=c0;c<=c1&&!hit;c++) if(rocked[c]&&heat[c]>ROCK_HEAT) hit=true;
       if(hit){
-        if(hstate[i]!==2){ hstate[i]=2; hprog[i]=0; rec.ruinsTotal++; }
+        if(hstate[i]!==3) rec.ruinsTotal++;   // a rebuilding house is already counted
+        hstate[i]=2; hprog[i]=0;
         continue;
       }
+      if(hstate[i]===3) continue;
+    }
+    if(hstate[i]===0||hstate[i]===1){
       if(hstate[i]===1){
         // steady small blaze, self-extinguishes on its own timer
         hprog[i]--;
@@ -641,30 +647,15 @@ function stepSim(){
     rec.delay=0;
   }
   if(rec.active&&!rec.done){
-    // construction vehicles rebuild ruins one at a time (visible progress)
-    if(rec.rebuildIdx<0){
-      for(let i=0;i<HOUSES.length;i++){
-        if(hstate[i]===2){ rec.rebuildIdx=i; rec.rebuildT=0; break; }
+    // REBUILD jobs in flight: a vehicle on each ruin, a tractor on each tree
+    for(let i=0;i<HOUSES.length;i++){
+      if(hstate[i]===3&&++hprog[i]>=REBUILD_TICKS){
+        hstate[i]=0; hprog[i]=0; rec.ruinsTotal--;
       }
     }
-    if(rec.rebuildIdx>=0){
-      rec.rebuildT++;
-      if(rec.rebuildT>=REBUILD_TICKS){
-        hstate[rec.rebuildIdx]=0; hprog[rec.rebuildIdx]=0;
-        rec.ruinsTotal--; rec.rebuildIdx=-1; rec.rebuildT=0;
-      }
-    }
-    // tractors replant scorched jungle one tree at a time
-    if(rec.replantIdx<0){
-      for(let i=0;i<TREES.length;i++){
-        if(tstate[i]===1){ rec.replantIdx=i; rec.replantT=0; break; }
-      }
-    }
-    if(rec.replantIdx>=0){
-      rec.replantT++;
-      if(rec.replantT>=REPLANT_TICKS){
-        tstate[rec.replantIdx]=0; tprog[rec.replantIdx]=0;
-        rec.scorchedTotal--; rec.replantIdx=-1; rec.replantT=0;
+    for(let i=0;i<TREES.length;i++){
+      if(tstate[i]===2&&++tprog[i]>=REPLANT_TICKS){
+        tstate[i]=0; tprog[i]=0; rec.scorchedTotal--;
       }
     }
     // birds return once the ground work is done
@@ -673,6 +664,21 @@ function stepSim(){
       rec.done=true; rec.active=false;
     }
   }
+}
+
+// --- recovery --- REBUILD press: one ruin -> vehicle starts, one scorched tree ->
+// tractor starts. Gated on recovery; a press with nothing left is a no-op.
+// Starting a job flips the sprite on the same tick (visible within 10 ticks).
+function rebuildPress(){
+  if(!rec.active||rec.done) return 0;
+  let n=0;
+  for(let i=0;i<HOUSES.length;i++){
+    if(hstate[i]===2){ hstate[i]=3; hprog[i]=0; n++; break; }
+  }
+  for(let i=0;i<TREES.length;i++){
+    if(tstate[i]===1){ tstate[i]=2; tprog[i]=0; n++; break; }
+  }
+  return n;
 }
 
 // hot lava anywhere? (no allocations)
@@ -757,6 +763,7 @@ function state(){
     vx:Array.from(vx), vstate:Array.from(vstate),
     ax:Array.from(ax), astate:Array.from(astate),
     hstate:Array.from(hstate), tstate:Array.from(tstate),
+    hprog:Array.from(hprog), tprog:Array.from(tprog),
     evacuating, recovery:{active:rec.active,done:rec.done,
       ruins:rec.ruinsTotal,scorched:rec.scorchedTotal},
     // --- slice 2a: walls + trucks --- snapshot for S7-S10 + determinism
@@ -872,14 +879,16 @@ function draw(){
   // trees (jungle): scorched palms burn back to bare fronds
   for(let i=0;i<TREES.length;i++){
     const t=TREES[i], x=(colX(t.c)+COL_W/2)/PXS|0;
-    blit(tstate[i]===1?'palm_burnt':'palm',x-7,gy[x]-21);
+    blit(tstate[i]===1||tstate[i]===2?'palm_burnt':'palm',x-7,gy[x]-21);
+    if(tstate[i]===2){ const gh=Math.max(1,Math.round(8*tprog[i]/REPLANT_TICKS));
+      ctx.fillStyle=P.L; ctx.fillRect(x-1,gy[x]-gh,3,gh); }
   }
   // houses (village): intact / burning / ruin / rebuilding
   for(let i=0;i<HOUSES.length;i++){
     const hs=HOUSES[i], st=hstate[i], x=(colX(hs.c)+hs.w*COL_W/2)/PXS|0, top=gy[x]-15;
     const name=i===0?'house_a':i===1?'house_b':'house_c';
     if(st===2) blit('house_ruin',x-9,top);
-    else if(st===3){ const im=IMG[name], hh=Math.max(1,Math.round(16*hprog[i]));
+    else if(st===3){ const im=IMG[name], hh=Math.max(1,Math.round(16*hprog[i]/REBUILD_TICKS));
       if(im) ctx.drawImage(im,0,16-hh,18,hh,x-9,top+16-hh,18,hh); }
     else{
       blit(name,x-9,top);
@@ -1045,10 +1054,19 @@ btnSafe.addEventListener('click',()=>{goSafety();});
 // --- slice 2a: walls + trucks ---
 const btnHelp=document.getElementById('btn-help');
 btnHelp.addEventListener('click',()=>{help();});
-// --- keys --- Space = ERUPT, Right Shift = HELP! (same functions as the buttons)
+// --- recovery --- REBUILD button: enabled only while recovery is active
+const btnRebuild=document.getElementById('btn-rebuild');
+btnRebuild.addEventListener('click',()=>{rebuildPress();});
+let rebuildUI=-1;
+function syncRebuildBtn(){
+  const on=rec.active&&!rec.done;
+  if(on!==rebuildUI){ rebuildUI=on; btnRebuild.classList.toggle('inactive',!on); }
+}
+// --- keys --- Space = ERUPT, Right Shift = HELP!, R = REBUILD (same functions as the buttons)
 function onKey(e){
   if(e.code==='Space'){ if(e.preventDefault) e.preventDefault(); if(!e.repeat) erupt(); }
   else if(e.code==='ShiftRight'&&!e.repeat) help();
+  else if(e.code==='KeyR'&&!e.repeat) rebuildPress();
 }
 window.addEventListener('keydown',onKey);
 
@@ -1058,6 +1076,7 @@ function frame(t){
   acc+=t-last; last=t;
   while(acc>=STEP_MS){ stepSim(); acc-=STEP_MS; }
   draw();
+  syncRebuildBtn();
   requestAnimationFrame(frame);
 }
 if(!hasImage) requestAnimationFrame(frame); // headless: no sprites to wait for
@@ -1076,7 +1095,7 @@ window.__GAME__={fx,LFX,sim,branches,heat,rocked,TERRAIN,draw,reset,erupt,stepSi
   BUILDERS,help,sendTrucks,onKey,plugged,fireballsLive,BURST_CLICKS,ERODE_STEP,ERODE_CAP,TERRAIN_BASE,builderRef:()=>({x:builder.x,dir:builder.dir,mode:builder.mode,slot:builder.slot,prog:builder.prog}),
   truckRef:()=>({x:truck.x,dir:truck.dir,mode:truck.mode,timer:truck.timer}),
   HELI,hprog,dropsLive,heliRef:()=>({x:heli.x,mode:heli.mode,timer:heli.timer,target:heli.target,cycle:heli.cycle,flights:heli.flights,eruptCycle}),
-  wallsBuiltRef:()=>wallsBuilt,
+  wallsBuiltRef:()=>wallsBuilt, rebuildPress, syncRebuildBtn,
   evacRef:()=>evacuating, recRef:()=>({active:rec.active,done:rec.done,
     ruins:rec.ruinsTotal,scorched:rec.scorchedTotal})};
 })();
