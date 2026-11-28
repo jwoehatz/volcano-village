@@ -461,7 +461,7 @@ function heliStep(){
   if(heli.mode===0) return;
   heli.timer++;
   if(heli.mode===1){
-    if(heli.target<0||hstate[heli.target]!==1) heli.target=heliTarget();
+    if(heli.target<0||(hstate[heli.target]!==1&&hstate[heli.target]!==2)) heli.target=heliTarget();
     if(heli.target<0){ heli.mode=3; heli.timer=0; return; }
     const tx=heliCol(heli.target), d=tx-heli.x;
     if(Math.abs(d)<=HELI.speed){ heli.x=tx; heli.mode=2; heli.timer=0; }
@@ -475,6 +475,7 @@ function heliStep(){
     if(hstate[i]===1&&hprog[i]>HELI.douseTicks) hprog[i]=HELI.douseTicks;
     if(heli.timer%HELI.coolEvery===0) heliCool(i);
     if(heli.timer>=HELI.hoverTicks){
+      if(hstate[i]===2){ hstate[i]=0; hprog[i]=0; if(rec.ruinsTotal>0) rec.ruinsTotal--; }
       heli.target=heliTarget();
       heli.mode=heli.target>=0?1:3; heli.timer=0;
     }
