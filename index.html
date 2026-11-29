@@ -13,6 +13,7 @@ button.big img{width:48px;height:48px;image-rendering:pixelated}
 button.big:active{transform:translateY(4px)}
 #btn-erupt{background:#e2481c;box-shadow:inset -4px -4px 0 #a3201c,inset 4px 4px 0 #ff8a1e,0 4px 0 #14101e}
 #btn-help{background:#3a6ad0;box-shadow:inset -4px -4px 0 #12304a,inset 4px 4px 0 #8fd3dc,0 4px 0 #14101e}
+#btn-build{background:#b8862c;box-shadow:inset -4px -4px 0 #7a5518,inset 4px 4px 0 #ffd98a,0 4px 0 #14101e}
 #btn-safe{background:#2f7a3a;box-shadow:inset -4px -4px 0 #1f4a2e,inset 4px 4px 0 #a6e05a,0 4px 0 #14101e}
 #btn-rebuild{background:#c47a14;box-shadow:inset -4px -4px 0 #8a4a0c,inset 4px 4px 0 #ffd23f,0 4px 0 #14101e}
 button.big small.key{font-size:11px;letter-spacing:.05em;padding:2px 4px;background:#14101e;color:#f4b48a;text-shadow:none;align-self:flex-end;margin-bottom:-6px}
@@ -23,6 +24,7 @@ button.inactive{opacity:.55;cursor:default}
 <div class="tag">POWERED BY HATZ<span>.</span>AI</div>
 <div id="ui">
 <button id="btn-erupt" class="big" aria-label="Erupt"><img data-s="icon_erupt" alt="">ERUPT<small class="key">Space</small></button>
+<button id="btn-build" class="big" aria-label="Build wall"><img data-s="icon_build" alt="">BUILD<small class="key">B</small></button>
 <button id="btn-help" class="big" aria-label="Send helpers"><img data-s="icon_help" alt="">HELP!<small class="key">R-Shift</small></button>
 <button id="btn-safe" class="big" aria-label="Go to safety"><img data-s="icon_safety" alt="">GO TO SAFETY</button>
 <button id="btn-rebuild" class="big inactive" aria-label="Rebuild">REBUILD<small class="key">R</small></button>
@@ -48,6 +50,18 @@ const COOL_TICKS=90;          // heat 1.0 -> dark rock in 9 s
 const COOL_RATE=1/COOL_TICKS;
 const ROCK_HEAT=0.15;         // at/below this a cell reads as cooled dark rock
 const VENT=6;                 // crater column — the fork point (both flanks descend)
+// --- lava accumulation (Phase 2): depth + raised ground ---
+// lavaDepth[c]: molten lava thickness (world px) sitting on cell c.
+// ground[c]: permanent raised ground from cooled lava (baked on cooling).
+// Effective surface = TERRAIN[c] + ground[c]; molten lava stacks on top.
+const DEPOSIT_FLAT=8;         // thickness laid per period at the flow head
+const GROUND_MAX=24;          // cap on raised ground — a max berm (24+2) is always
+                              // overtoppable within POOL_CAP (32), so old lava
+                              // never permanently seals the route (S24)
+const OVERTOP_MIN=2;          // lava surface must clear the target by this to spill
+const POOL_CAP=32;            // max molten thickness a cell holds before it stops taking lava
+const DEPOSIT_STEEP=3;        // residue left behind when the bulk spills onward
+const CLEAR_TICKS=50;         // construction vehicle clears a building site over 5 s
 const FX_N=48, FX_PER=12, FX_LIFE=18, FX_G=1.6; // eruption fx pool (render-side)
 // --- vent: seal / burst / boil-over --- (PLAN-VENT.md, R10d)
 const BURST_CLICKS=3;         // sealed-vent ERUPT clicks until the cap bursts
@@ -65,7 +79,14 @@ const TERRAIN=[
   44, 42, 40, 38, 36, 34,112,130,160,190,160,130,105, 82, 60, 40];
 // --- slice 2a: walls --- pristine profile: walls bump TERRAIN, reset restores.
 const TERRAIN_BASE=TERRAIN.slice();
-
+// --- lava accumulation (Phase 2): declared before traceRoute's first call —
+// routing reads the EFFECTIVE surface (pristine terrain + cooled-lava ground).
+const lavaDepth=new Float64Array(COLS); // molten thickness per cell (world px)
+const ground=new Float64Array(COLS);    // raised ground from cooled lava (world px)
+// effective surface height of a column: pristine terrain + raised ground.
+// Molten lava on top is NOT part of the routing surface (it flows away); it
+// only matters for overtopping checks, which add lavaDepth at the call site.
+function surf(c){ return TERRAIN[c]+ground[c]; }
 // scenery tables (static this slice)
 const TREES=[
   {c:14,h:46},{c:17,h:60},{c:20,h:52},{c:24,h:66},{c:28,h:58},{c:31,h:48},
@@ -164,6 +185,11 @@ function traceRoute(start,dir){
   cols[n++]=i;
   while(n<COLS){
     const a=i-1, b=i+1; let best=-1;
+    // --- lava accumulation --- the ROUTE stays on pristine terrain + walls:
+    // it is the path lava would take downhill. Flow-over is handled by the
+    // depth model in stepSim (pools until its surface clears the target's
+    // effective surface), so routes always reach their natural sink and old
+    // raised ground can never trap the route in a local minimum.
     if(a>=0&&TERRAIN[a]<TERRAIN[i]&&!wstate[a]) best=a;
     if(b<COLS&&TERRAIN[b]<TERRAIN[i]&&!wstate[b]){
       if(best<0||TERRAIN[b]<TERRAIN[best]||(TERRAIN[b]===TERRAIN[best]&&dir>0)) best=b;
@@ -219,6 +245,9 @@ const tprog=new Float64Array(TREES.length);
 // Recovery bookkeeping. REBUILD presses start jobs: a ruin goes hstate 2->3,
 // a scorched tree goes tstate 1->2; each job's elapsed ticks live in hprog/tprog.
 const rec={active:false,delay:0,ruinsTotal:0,scorchedTotal:0,done:false};
+// --- Bug A fix: after recovery, walkers head home (state 4) before wandering again.
+const RETURN_HOME=4;       // walker state: walking back down from the safe hill
+const HOME_ARRIVE=0.6;     // within this many cols of home -> resume wandering
 let evacuating=false;      // GO TO SAFETY latched island-wide
 let vrng=null;             // forked sfc32 stream 'villagers' (R10a)
 // --- slice 2a: firetruck --- one preallocated entity, no closures (R10c).
@@ -233,8 +262,9 @@ const heli={x:HELI.enterX,mode:0,timer:0,target:-1,cycle:-1,flights:0};
 let eruptCycle=0, heliRng=null;
 const dropT=new Int32Array(HELI.dropN).fill(-9999), dropX=new Float32Array(HELI.dropN);
 let dropNext=0;
-// builder mode: 0 idle, 1 driving to slot, 2 building, 3 returning. slot -1 = none.
-const builder={x:BUILDERS.base,dir:-1,mode:0,slot:-1,prog:0};
+// builder mode: 0 idle, 1 driving to site, 2 working, 3 returning. slot -1 = none.
+// job: 0 build wall, 1 clear cooled lava off a house site. house = job target.
+const builder={x:BUILDERS.base,dir:-1,mode:0,slot:-1,prog:0,job:0,house:-1};
 // --- scale-up: eruption fx --- fixed render-side pool (R10c). Ballistic
 // embers evaluated analytically from spawn tick; own LCG counter, never
 // touches sim RNG streams or the state() snapshot (S6 determinism).
@@ -252,6 +282,7 @@ function reset(seed){
   sim.tick=0; sim.volume=0; sim.windowTicks=0; sim.ventFlash=0;
   sim.lastErupt=-1; sim.seed=seed;
   heat.fill(0); rocked.fill(0);
+  lavaDepth.fill(0); ground.fill(0);   // --- lava accumulation --- fresh island
   sim.minRock=COLS; sim.maxRock=-1;
   const fork=new Rng(seed).fork('fork');
   sim.spill=fork.chance(0.75); // fork choice at the crater: back-flank spill or not
@@ -280,6 +311,7 @@ function reset(seed){
   retrace();
   truck.x=TRUCKS.base; truck.dir=1; truck.mode=0; truck.timer=0;
   builder.x=BUILDERS.base; builder.dir=-1; builder.mode=0; builder.slot=-1; builder.prog=0;
+  builder.job=0; builder.house=-1;
   fxT.fill(-9999); fxNext=0; fxSeed=1;
   // --- vent --- clear seal pressure, restore eroded lip, re-trace
   sim.pressure=0; sim.bursts=0; sim.boils=0; sim.lastBurst=-1; sim.lastBoil=-1;
@@ -329,6 +361,10 @@ function erupt(){
 }
 function eruptFlow(){
   if(sim.windowTicks===0) eruptCycle++;   // --- helicopter --- a new eruption cycle opens
+  // --- Bug B fix: a new eruption cycle re-arms recovery. rec.done used to
+  // latch forever, so after one full recovery a second eruption left ruins
+  // that could never be rebuilt (REBUILD stayed greyed out).
+  if(rec.done){ rec.done=false; rec.delay=0; }
   sim.volume+=BURST;
   sim.windowTicks=WINDOW_TICKS;
   sim.ventFlash=1;
@@ -336,6 +372,7 @@ function eruptFlow(){
   fxSpawn();
   // fresh lava is immediately visible at the vent (clarity: effect within ~1 s)
   heat[VENT]=1;
+  if(lavaDepth[VENT]<POOL_CAP) lavaDepth[VENT]+=DEPOSIT_FLAT; // the crater pool fills
   if(!rocked[VENT]){rocked[VENT]=1;}
   if(VENT<sim.minRock)sim.minRock=VENT;
   if(VENT>sim.maxRock)sim.maxRock=VENT;
@@ -387,8 +424,8 @@ function pickSlot(){
   }
   return -1;
 }
-// HELP!: dispatch helpers — a construction vehicle to the next useful wall
-// slot, and the firetruck if lava is flowing. Friendly no-op if busy.
+// BUILD: dispatch the construction vehicle to the next useful wall slot.
+// Friendly no-op if busy. (HELP! sends only the firetruck — see help().)
 function sendBuilder(){
   if(builder.mode!==0) return -1;
   const c=pickSlot();
@@ -398,7 +435,8 @@ function sendBuilder(){
   builder.x+=builder.dir*BUILDERS.speed; // rolls out on the press (1 s rule)
   return c;
 }
-function help(){ sendTrucks(); return sendBuilder(); }
+function build(){ return sendBuilder(); }
+function help(){ sendTrucks(); }
 
 // --- slice 2a: firetrucks --- SEND FIRETRUCKS: dispatch from the village base.
 // Clarity: the truck starts moving immediately on press (mode leaves idle).
@@ -499,34 +537,78 @@ function stepSim(){
   for(let bi=0;bi<2;bi++){
     const b=branches[bi];
     if(!b.active) continue;
+    const dir=bi===0?1:-1;
     b.timer++;
-    // --- slice 2a: walls --- pool before a wall, then spill around it.
-    // When the front's next route step JUMPS over a walled column
-    // (traceRoute skips walls), lava pools at the wall's base for
-    // WALL_POOL_TICKS (visible glow in render) and the front holds —
-    // then the wall's column is kissed (rocked) and the flow continues
-    // around it. Walls slow, never stop. Once kissed, no re-pool.
-    if(b.front<b.len&&b.front>0){
-      const prev=b.route[b.front-1], next=b.route[b.front];
-      if(next-prev===2&&wstate[prev+1]&&!rocked[prev+1]){
-        const w=prev+1;
-        wpool[w]++;
-        if(wpool[w]>=WALL_POOL_TICKS){
-          wpool[w]=0;
-          heat[w]=1; rocked[w]=1;      // lava kisses the wall's base
-          if(w<s.minRock)s.minRock=w;
-          if(w>s.maxRock)s.maxRock=w;
-          s.volume-=1; b.timer=0;      // next tick the main advance continues around
+    if(s.volume<1) continue;           // no lava budget: nothing moves or grows
+    if(b.front<b.len){
+      if(b.timer>=b.period){
+        b.timer=0;
+        // --- lava accumulation --- the head is the last covered cell; each
+        // period it receives molten thickness (flat ground: it piles; steep:
+        // a thin smear runs on) and may spill onto the next route cell only
+        // when its lava surface clears the target's effective surface.
+        const head=b.front>0?b.route[b.front-1]:VENT;
+        const cell=b.route[b.front];
+        // --- walls --- a wall is a true barrier: the head pools against it
+        // until its lava surface rises over the wall's top course, then the
+        // flow crests the wall column itself (walls redirect and delay,
+        // never stop — gentle tone).
+        const wallJump=cell-head===2&&wstate[head+1];
+        if(lavaDepth[head]<POOL_CAP){
+          lavaDepth[head]+=DEPOSIT_FLAT; heat[head]=1;
         }
-        continue;                      // front holds at the wall while pooling
+        if(!rocked[head]){rocked[head]=1;
+          if(head<s.minRock)s.minRock=head; if(head>s.maxRock)s.maxRock=head;}
+        if(wallJump) wpool[head+1]++;  // pooling glow at the wall
+        // surf(wallCol) already includes the WALL_H bump (finishWall bumps
+        // TERRAIN), so the crest target is just the wall's effective surface.
+        const need=wallJump?surf(head+1)+OVERTOP_MIN
+                           :surf(cell)+lavaDepth[cell]+OVERTOP_MIN;
+        if(surf(head)+lavaDepth[head] >= need){
+          // spill: the moving bulk flows on, a thin residue stays and cools.
+          // Cresting a wall kisses it: the walled column is rocked (lava
+          // visibly touches the wall) without joining the route.
+          let bulk=lavaDepth[head]-DEPOSIT_STEEP; if(bulk<0)bulk=0;
+          const room=POOL_CAP-lavaDepth[cell]; if(bulk>room)bulk=room>0?room:0;
+          lavaDepth[cell]+=bulk; lavaDepth[head]-=bulk;
+          heat[cell]=1; rocked[cell]=1;
+          if(wallJump&&!rocked[head+1]){ rocked[head+1]=1; heat[head+1]=1; }
+          if(cell<s.minRock)s.minRock=cell;
+          if(cell>s.maxRock)s.maxRock=cell;
+          b.front++; s.volume-=1;
+        }
       }
-    }
-    if(b.timer>=b.period&&s.volume>=1&&b.front<b.len){
-      const cell=b.route[b.front];
-      heat[cell]=1; rocked[cell]=1;
-      if(cell<s.minRock)s.minRock=cell;
-      if(cell>s.maxRock)s.maxRock=cell;
-      b.front++; s.volume-=1; b.timer=0;
+    }else{
+      // --- terminal pool --- the flow's end (natural stop, wall base or
+      // coast): arriving lava piles up here. Deposits are fed only while the
+      // eruption window is open — once it closes the pool stops being fed,
+      // cools, and recovery can open (no livelock). Deposits do NOT consume
+      // volume: the shared budget must still cover both routes' advances
+      // (S25 arithmetic). The crest check lets lava flow OVER raised ground
+      // — but never onto the safe hill.
+      if(b.timer>=b.period){
+        b.timer=0;
+        const head=b.route[b.len-1];
+        if(s.windowTicks>0&&lavaDepth[head]<POOL_CAP){
+          lavaDepth[head]+=DEPOSIT_FLAT; heat[head]=1;
+        }
+        if(!rocked[head]){rocked[head]=1;
+          if(head<s.minRock)s.minRock=head; if(head>s.maxRock)s.maxRock=head;}
+        const n=head+dir;
+        if(n>=0&&n<COLS&&wstate[n]) wpool[n]++;   // pooling glow at a wall
+        // crest check: never onto the safe hill (n < SAFE_LO keeps it safe)
+        if(n>=0&&n<COLS&&n<SAFE_LO&&lavaDepth[head]>DEPOSIT_STEEP&&
+           surf(head)+lavaDepth[head] >= surf(n)+lavaDepth[n]+OVERTOP_MIN){
+          b.route[b.len]=n; b.len++;             // extend the route over/onto it
+          let bulk=lavaDepth[head]-DEPOSIT_STEEP; if(bulk<0)bulk=0;
+          const room=POOL_CAP-lavaDepth[n]; if(bulk>room)bulk=room>0?room:0;
+          lavaDepth[n]+=bulk; lavaDepth[head]-=bulk;
+          heat[n]=1; rocked[n]=1;
+          if(n<s.minRock)s.minRock=n;
+          if(n>s.maxRock)s.maxRock=n;
+          b.front++; s.volume-=1;
+        }
+      }
     }
   }
   // --- slice 2a: firetruck --- state machine (one entity, no allocations).
@@ -552,9 +634,25 @@ function stepSim(){
     }
   }
   // --- helpers: construction vehicle --- (one entity, no allocations)
+  // job 0 = build a wall at slot, 1 = clear cooled lava off a house site.
   if(builder.mode===1||builder.mode===2){
     const c=builder.slot;
-    if(lavaFront()>=c-1||rocked[c]){ builder.mode=3; builder.prog=0; } // lava got there first: head home
+    if(builder.job===1){
+      // clear job: drive to the site, scoop, return. Lava must be cold here
+      // (recovery gate), so no abort check — just drive and clear.
+      if(builder.mode===1){
+        builder.dir=c>=builder.x?1:-1;
+        builder.x+=builder.dir*BUILDERS.speed;
+        if(Math.abs(builder.x-c)<=BUILDERS.speed){ builder.x=c; builder.mode=2; builder.prog=0; }
+      }else if(++builder.prog>=CLEAR_TICKS){
+        // scoop: the site's raised ground is removed (lava cleared away),
+        // then the house goes straight to rebuilding
+        const hs=HOUSES[builder.house];
+        for(let cc=hs.c;cc<hs.c+hs.w;cc++){ ground[cc]=0; lavaDepth[cc]=0; }
+        if(builder.house>=0&&hstate[builder.house]===5){ hstate[builder.house]=3; hprog[builder.house]=0; }
+        builder.mode=3; builder.prog=0; builder.job=0; builder.house=-1;
+      }
+    }else if(lavaFront()>=c-1||rocked[c]){ builder.mode=3; builder.prog=0; } // lava got there first: head home
     else if(builder.mode===1){
       builder.dir=c>=builder.x?1:-1;
       builder.x+=builder.dir*BUILDERS.speed;
@@ -573,6 +671,13 @@ function stepSim(){
     if(rocked[i]&&heat[i]>0){
       const h=heat[i]-COOL_RATE;
       heat[i]=h>0?h:0;
+      // --- lava accumulation --- cooled molten lava bakes into the ground:
+      // the cell's surface rises by its molten thickness (capped), and the
+      // molten layer empties. New lava then flows OVER the raised rock.
+      if(heat[i]<=ROCK_HEAT&&lavaDepth[i]>0){
+        let g=ground[i]+lavaDepth[i]; if(g>GROUND_MAX)g=GROUND_MAX;
+        ground[i]=g; lavaDepth[i]=0;
+      }
     }
   }
   // --- slice 2b: villagers --- walker update (villagers + animals, shared logic)
@@ -649,6 +754,15 @@ function stepSim(){
   if(rec.active&&!rec.done){
     // REBUILD jobs in flight: a vehicle on each ruin, a tractor on each tree
     for(let i=0;i<HOUSES.length;i++){
+      if(hstate[i]===5){
+        // clearing job: the builder scoops the site; when done, rebuild starts
+        if(builder.mode===0||builder.house!==i){ // builder lost (reset edge): clear directly
+          const hs=HOUSES[i];
+          for(let cc=hs.c;cc<hs.c+hs.w;cc++){ ground[cc]=0; lavaDepth[cc]=0; }
+          hstate[i]=3; hprog[i]=0;
+        }
+        continue;
+      }
       if(hstate[i]===3&&++hprog[i]>=REBUILD_TICKS){
         hstate[i]=0; hprog[i]=0; rec.ruinsTotal--;
       }
@@ -658,9 +772,11 @@ function stepSim(){
         tstate[i]=0; tprog[i]=0; rec.scorchedTotal--;
       }
     }
-    // birds return once the ground work is done
+    // birds return once the ground work is done; walkers head back home
     if(rec.ruinsTotal<=0&&rec.scorchedTotal<=0){
       for(let i=0;i<BIRDS.length;i++) bmode[i]=2;
+      for(let i=0;i<VILLAGERS.length;i++){ if(vstate[i]===3){ vstate[i]=RETURN_HOME; } }
+      for(let i=0;i<ANIMALS.length;i++){ if(astate[i]===3){ astate[i]=RETURN_HOME; } }
       rec.done=true; rec.active=false;
     }
   }
@@ -669,11 +785,30 @@ function stepSim(){
 // --- recovery --- REBUILD press: one ruin -> vehicle starts, one scorched tree ->
 // tractor starts. Gated on recovery; a press with nothing left is a no-op.
 // Starting a job flips the sprite on the same tick (visible within 10 ticks).
+// --- lava accumulation --- a ruin under a REAL berm of cooled lava (thicker
+// than a single pool deposit — a thin 3-5px dusting doesn't block rebuilding)
+// needs the construction vehicle to CLEAR the site first: hstate 2 -> 5
+// (clearing), builder drives out and scoops the cooled lava off the
+// footprint, then the house rebuilds (5 -> 3). A ruin on clean or lightly
+// dusted ground rebuilds directly (2 -> 3).
+function houseOnLava(i){
+  const hs=HOUSES[i];
+  for(let c=hs.c;c<hs.c+hs.w;c++) if(ground[c]>DEPOSIT_FLAT) return true;
+  return false;
+}
 function rebuildPress(){
   if(!rec.active||rec.done) return 0;
   let n=0;
   for(let i=0;i<HOUSES.length;i++){
-    if(hstate[i]===2){ hstate[i]=3; hprog[i]=0; n++; break; }
+    if(hstate[i]===2){
+      hstate[i]=houseOnLava(i)?5:3; hprog[i]=0; n++;
+      if(hstate[i]===5){ // dispatch the builder to clear the site
+        builder.job=1; builder.house=i;
+        builder.slot=HOUSES[i].c; builder.prog=0; builder.mode=1;
+        builder.dir=builder.x>=HOUSES[i].c?-1:1;
+      }
+      break;
+    }
   }
   for(let i=0;i<TREES.length;i++){
     if(tstate[i]===1){ tstate[i]=2; tprog[i]=0; n++; break; }
@@ -702,8 +837,17 @@ function allOnHill(){
 // shared walker step: calm purposeful movement, never panic (gentle tone).
 // state 0 wander: idle drift near home. 1 flee: walk away from lava front.
 // 2 evacuate: walk toward safe hill. 3 safe: at the hill, small idle shuffle.
+// 4 return: after recovery, walk back down to the home column, then wander.
 function updateWalker(x,dir,st,tm,i,front){
   if(st[i]===3) return; // safe: settled on the hill
+  if(st[i]===4){
+    // heading home after recovery: walk toward the home column at flee speed
+    const home=WALKER_HOME(x,i), d=home-x[i];
+    if(Math.abs(d)<=HOME_ARRIVE){ x[i]=home; st[i]=0; tm[i]=0; dir[i]=1; return; }
+    dir[i]=d>0?1:-1;
+    x[i]+=dir[i]*FLEE_SPEED;
+    return;
+  }
   if(st[i]===0){
     // auto-escape: lava front within danger radius -> calm walk away (no panic)
     if(front>=0){
@@ -757,6 +901,7 @@ function state(){
     ventFlash:sim.ventFlash, lastErupt:sim.lastErupt, spill:sim.spill,
     minRock:sim.minRock, maxRock:sim.maxRock,
     heat:Array.from(heat), rocked:Array.from(rocked),
+    lavaDepth:Array.from(lavaDepth), ground:Array.from(ground),
     branches:[{active:R.active,front:R.front,len:R.len},
              {active:L.active,front:L.front,len:L.len}],
     // --- slice 2b: villagers --- snapshot for smoke + determinism compare
@@ -795,9 +940,9 @@ const VX=VENT*5+2;                       // vent centre column in pixels
 const WALL_HALF=11;                      // wall sprite drawn 22 px wide, centred on its slot
 
 function colX(c){return c*COL_W;}
-function groundY(c){return H-TERRAIN[c];}
-// per-pixel ground line from the pristine height field (interpolated between
-// column centres; walls are sprites on top). Static, computed once.
+function groundY(c){return H-TERRAIN[c]-ground[c];}
+// per-pixel ground line: pristine terrain, then raised ground (cooled lava)
+// is drawn as a rock overlay on top (drawRock), so the static bake stays valid.
 const gy=new Int16Array(BW);
 for(let x=0;x<BW;x++){
   let f=(x*PXS+2)/COL_W-0.5; if(f<0)f=0; if(f>COLS-1)f=COLS-1;
@@ -823,6 +968,30 @@ function blitFlip(n,x,y,w){ const im=IMG[n]; if(!im) return;
   ctx.save(); ctx.translate((x|0)+w,y|0); ctx.scale(-1,1); ctx.drawImage(im,0,0); ctx.restore(); }
 function px(x,y,col){ ctx.fillStyle=col; ctx.fillRect(x|0,y|0,1,1); }
 
+// dynamic ground line for sprites: pristine bake + raised ground (cooled lava).
+// Used by trees, houses and walkers so things sit ON the new surface.
+function gyAt(x){
+  const f=(x*PXS+2)/COL_W-0.5; const c0=f<0?0:f>COLS-1?COLS-1:f|0;
+  const c1=c0<COLS-1?c0+1:c0, t=(f<0?0:f>COLS-1?1:f)-c0;
+  const g=ground[c0]*(1-t)+ground[c1]*t;
+  return gy[x]-Math.round(g/PXS);
+}
+// rock overlay: cooled lava raises the ground — draw the raised block over the
+// pristine backdrop (crisp top edge, dark rock body, dithered strata).
+function drawRock(){
+  for(let c=sim.minRock;c<=sim.maxRock;c++){
+    if(!rocked[c]||ground[c]<=0) continue;
+    const d=Math.round(ground[c]/PXS); if(d<=0) continue;
+    for(let x=c*5;x<c*5+5;x++){
+      const g=gy[x], top=g-d;
+      for(let y=top;y<g;y++){
+        const k=y===top?(x&3?P.R:P.o):(bay(x,y)<8?P.R:P.r);
+        px(x,y,k);
+      }
+      px(x,top-1,(x&3)?P.o:P.R); // crisp skyline edge
+    }
+  }
+}
 // static backdrop: sky sprite + terrain + sea + safe-hill flag, baked once
 let bgc=null;
 function bakeBackdrop(){
@@ -875,19 +1044,22 @@ function draw(){
   const ox=since<3?Math.round(Math.sin(since*9)*(1-since/3)):0; // tiny gentle wobble, whole pixels
   if(ox) ctx.setTransform(1,0,0,1,ox,0);
   if(bgc) ctx.drawImage(bgc,0,0); else blit('sky',0,0);
+  drawRock();   // --- lava accumulation --- raised ground from cooled lava
   drawVent(ft,since);
-  // trees (jungle): scorched palms burn back to bare fronds
+  // trees (jungle): scorched palms burn back to bare fronds; replanted trees
+  // sit on the raised ground (gyAt), not buried at the old terrain height
   for(let i=0;i<TREES.length;i++){
-    const t=TREES[i], x=(colX(t.c)+COL_W/2)/PXS|0;
-    blit(tstate[i]===1||tstate[i]===2?'palm_burnt':'palm',x-7,gy[x]-21);
+    const t=TREES[i], x=(colX(t.c)+COL_W/2)/PXS|0, g=gyAt(x);
+    blit(tstate[i]===1||tstate[i]===2?'palm_burnt':'palm',x-7,g-21);
     if(tstate[i]===2){ const gh=Math.max(1,Math.round(8*tprog[i]/REPLANT_TICKS));
-      ctx.fillStyle=P.L; ctx.fillRect(x-1,gy[x]-gh,3,gh); }
+      ctx.fillStyle=P.L; ctx.fillRect(x-1,g-gh,3,gh); }
   }
-  // houses (village): intact / burning / ruin / rebuilding
+  // houses (village): intact / burning / ruin / rebuilding / clearing
   for(let i=0;i<HOUSES.length;i++){
-    const hs=HOUSES[i], st=hstate[i], x=(colX(hs.c)+hs.w*COL_W/2)/PXS|0, top=gy[x]-15;
+    const hs=HOUSES[i], st=hstate[i], x=(colX(hs.c)+hs.w*COL_W/2)/PXS|0, top=gyAt(x)-15;
     const name=i===0?'house_a':i===1?'house_b':'house_c';
     if(st===2) blit('house_ruin',x-9,top);
+    else if(st===5) blit('house_ruin',x-9,top);   // site being cleared: ruin stays visible
     else if(st===3){ const im=IMG[name], hh=Math.max(1,Math.round(16*hprog[i]/REBUILD_TICKS));
       if(im) ctx.drawImage(im,0,16-hh,18,hh,x-9,top+16-hh,18,hh); }
     else{
@@ -898,16 +1070,18 @@ function draw(){
         ctx.fillStyle=P.y; ctx.fillRect(x,top-2-fl,1,2); }
     }
   }
-  // lava / cooled rock on touched cells (molten + crust handled by lava-fx.js)
+  // lava / cooled rock on touched cells (molten + crust handled by lava-fx.js).
+  // --- lava accumulation --- molten lava draws on top of the raised ground:
+  // its surface sits lavaDepth above the effective ground line.
   for(let c=sim.minRock;c<=sim.maxRock;c++){
     if(!rocked[c]) continue;
-    const h=heat[c];
+    const h=heat[c], d=Math.round(lavaDepth[c]/PXS);
     if(h>ROCK_HEAT&&fx.on) continue;
     for(let x=c*5;x<c*5+5;x++){
-      const g=gy[x];
-      if(h>ROCK_HEAT){ ctx.fillStyle=h>0.66?P.m:h>0.33?P.C:P.c; ctx.fillRect(x,g-2,1,4);
-        if(h>0.66) px(x,g-1,P.y); }
-      else{ ctx.fillStyle=P.r; ctx.fillRect(x,g-1,1,3); px(x,g-2,(x&3)?P.R:P.o); }
+      const g=gyAt(x), top=g-d;
+      if(h>ROCK_HEAT){ ctx.fillStyle=h>0.66?P.m:h>0.33?P.C:P.c; ctx.fillRect(x,top-2,1,4);
+        if(h>0.66) px(x,top-1,P.y); }
+      else{ ctx.fillStyle=P.r; ctx.fillRect(x,top-1,1,3); px(x,top-2,(x&3)?P.R:P.o); }
     }
   }
   if(fx.on){ LFX.update(); LFX.drawLava(ctx,ft); }
@@ -924,7 +1098,7 @@ function draw(){
   }
   // firetruck (sprite faces left) + water arc while spraying
   {
-    const x=(colX(truck.x)+COL_W/2)/PXS|0, g=gy[x<0?0:x>=BW?BW-1:x], top=g-15;
+    const x=(colX(truck.x)+COL_W/2)/PXS|0, g=gyAt(x<0?0:x>=BW?BW-1:x), top=g-15;
     if(truck.dir>0) blitFlip('firetruck',x-15,top,30); else blit('firetruck',x-15,top);
     if(truck.mode===2){
       const f=lavaFront(), tc=f>=0?f:Math.round(truck.x)+truck.dir*2;
@@ -941,7 +1115,7 @@ function draw(){
   }
   // construction vehicle (sprite faces left), arm scoops while building
   {
-    const x=(colX(builder.x)+COL_W/2)/PXS|0, g=gy[x<0?0:x>=BW?BW-1:x], top=g-21;
+    const x=(colX(builder.x)+COL_W/2)/PXS|0, g=gyAt(x<0?0:x>=BW?BW-1:x), top=g-21;
     const n=builder.mode===2&&((sim.tick>>1)&1)?'digger_up':'digger_down';
     if(builder.dir>0) blitFlip(n,x-18,top,36); else blit(n,x-18,top);
   }
@@ -1031,8 +1205,8 @@ function drawCap(ft,g,x0,y0){
 
 // villagers (two shirts, two walk frames) and goats; walkers ignore wall bumps
 function drawWalker(x,dir,st,i,kind){
-  const xc=(colX(x)+COL_W/2)/PXS|0, g=gy[xc<0?0:xc>=BW?BW-1:xc];
-  const moving=st===1||st===2, step=moving?((sim.tick+i)>>1)&1:((sim.tick>>3)+i)&1&(st===0?1:0);
+  const xc=(colX(x)+COL_W/2)/PXS|0, g=gyAt(xc<0?0:xc>=BW?BW-1:xc);
+  const moving=st===1||st===2||st===4, step=moving?((sim.tick+i)>>1)&1:((sim.tick>>3)+i)&1&(st===0?1:0);
   if(kind===0){
     const n=(i&1)?(step?'villagerb_2':'villagerb_1'):(step?'villager_2':'villager_1');
     blit(n,xc-5,g-13-(moving&&step?1:0));
@@ -1054,6 +1228,8 @@ btnSafe.addEventListener('click',()=>{goSafety();});
 // --- slice 2a: walls + trucks ---
 const btnHelp=document.getElementById('btn-help');
 btnHelp.addEventListener('click',()=>{help();});
+const btnBuild=document.getElementById('btn-build');
+btnBuild.addEventListener('click',()=>{build();});
 // --- recovery --- REBUILD button: enabled only while recovery is active
 const btnRebuild=document.getElementById('btn-rebuild');
 btnRebuild.addEventListener('click',()=>{rebuildPress();});
@@ -1062,9 +1238,10 @@ function syncRebuildBtn(){
   const on=rec.active&&!rec.done;
   if(on!==rebuildUI){ rebuildUI=on; btnRebuild.classList.toggle('inactive',!on); }
 }
-// --- keys --- Space = ERUPT, Right Shift = HELP!, R = REBUILD (same functions as the buttons)
+// --- keys --- Space = ERUPT, B = BUILD, Right Shift = HELP!, R = REBUILD
 function onKey(e){
   if(e.code==='Space'){ if(e.preventDefault) e.preventDefault(); if(!e.repeat) erupt(); }
+  else if(e.code==='KeyB'&&!e.repeat) build();
   else if(e.code==='ShiftRight'&&!e.repeat) help();
   else if(e.code==='KeyR'&&!e.repeat) rebuildPress();
 }
@@ -1085,6 +1262,8 @@ if(!hasImage) requestAnimationFrame(frame); // headless: no sprites to wait for
 // headless hook (R10a): smoke drives reset/erupt/stepSim/state directly
 window.__GAME__={fx,LFX,sim,branches,heat,rocked,TERRAIN,draw,reset,erupt,stepSim,state,
   COLS,COL_W,STEP_MS,WINDOW_TICKS,BURST,TRICKLE,ADVANCE_TICKS,COOL_TICKS,ROCK_HEAT,VENT,
+  lavaDepth,ground,surf,DEPOSIT_FLAT,DEPOSIT_STEEP,GROUND_MAX,OVERTOP_MIN,POOL_CAP,
+  CLEAR_TICKS,RETURN_HOME,HOME_ARRIVE,
   // --- slice 2b: villagers --- exports for S11-S15
   VILLAGERS,ANIMALS,BIRDS,HOUSES,TREES,
   vx,vstate,ax,astate,hstate,tstate,bmode,
@@ -1092,7 +1271,7 @@ window.__GAME__={fx,LFX,sim,branches,heat,rocked,TERRAIN,draw,reset,erupt,stepSi
   FIRE_TICKS,REBUILD_TICKS,REPLANT_TICKS,RECOVERY_DELAY,
   // --- slice 2a: walls + trucks --- exports for S7-S10
   WALL_SLOTS,WALL_H,WALL_POOL_TICKS,TRUCKS,wstate,wpool,
-  BUILDERS,help,sendTrucks,onKey,plugged,fireballsLive,BURST_CLICKS,ERODE_STEP,ERODE_CAP,TERRAIN_BASE,builderRef:()=>({x:builder.x,dir:builder.dir,mode:builder.mode,slot:builder.slot,prog:builder.prog}),
+  BUILDERS,help,build,sendTrucks,onKey,plugged,fireballsLive,BURST_CLICKS,ERODE_STEP,ERODE_CAP,TERRAIN_BASE,builderRef:()=>({x:builder.x,dir:builder.dir,mode:builder.mode,slot:builder.slot,prog:builder.prog}),
   truckRef:()=>({x:truck.x,dir:truck.dir,mode:truck.mode,timer:truck.timer}),
   HELI,hprog,dropsLive,heliRef:()=>({x:heli.x,mode:heli.mode,timer:heli.timer,target:heli.target,cycle:heli.cycle,flights:heli.flights,eruptCycle}),
   wallsBuiltRef:()=>wallsBuilt, rebuildPress, syncRebuildBtn,

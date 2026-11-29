@@ -5,12 +5,14 @@ below a friendly volcano; kids press big buttons to make lava flow, and the
 focus is keeping everyone safe and helping the village recover. Tone:
 preparation, teamwork, restoration — never destruction.
 
-**Status:** Slices 1, 2a, 2b and helpers built — three big buttons. ERUPT makes
-lava, HELP! sends a construction vehicle to build a wall and a firetruck to
-spray the flow, GO TO SAFETY moves villagers and animals to the hill, and the
-village rebuilds afterward.
+**Status:** Slices 1, 2a, 2b, helpers, lava accumulation and the BUILD/HELP
+split built — four big buttons. ERUPT makes lava, BUILD sends the construction
+vehicle to raise a wall, HELP! sends the firetruck to spray the flow, GO TO
+SAFETY moves villagers and animals to the hill, and the village rebuilds
+afterward. Cooled lava piles up as permanent raised ground that new flows
+creep over.
 
-Screenshots: shots/ — 14 JPEGs (01-idle … 10-embers, 11-cap-burst, 12-boil-over, 13-heli-rescue, 14-heli-arrive), regenerate with `node shots/capture.mjs`.
+Screenshots: shots/ — 18 JPEGs (01-idle … 10-embers, 11-cap-burst, 12-boil-over, 13-heli-rescue, 14-heli-arrive, 15-lava-pile, 16-tree-raised, 17-clear-site, 18-return-home), regenerate with `node shots/capture.mjs`.
 
 **Pixel art (2026-11-27):** the game now renders true pixel art: a 320×180 back buffer scaled ×4 nearest-neighbour, a fixed 32-colour palette, sprites authored as code in `style/sprites.px.js`, and lava/embers drawn as 1 px palette rects with a Bayer-dithered glow. The brightest colour (`#fff6c8`) belongs to lava only. See `PLAN-PIXEL-ART.md`.
 
@@ -38,7 +40,7 @@ only; works from file:// and GitHub Pages with no server or build at runtime.
   is the approved style sample; `style/build-sprites-js.mjs` regenerates `sprites.js`.
 - `smoke.mjs` — headless behavioral smoke harness (node:vm + DOM stub, drives
   the sim through `window.__GAME__`). Run: `node smoke.mjs`.
-- `shots/capture.mjs` — reproducible Playwright screenshot capture (14 shots).
+- `shots/capture.mjs` — reproducible Playwright screenshot capture (18 shots).
 - `shots/verify-pixels.mjs` — numeric pixel checks on the back buffer
   (colour count, off-palette pixels, lava-is-brightest).
 - `PLAN-*.md` — design docs (slice 1, 2a, 2b, helpers, scale-up, lava fx, pixel art).
@@ -67,12 +69,20 @@ node games/volcano-village/style/build-sprites-js.mjs
   click; a countdown bar (no numbers) drains while the window is open.
 - **Cooling:** each touched cell's heat decays from 1 to 0 over 9 s; below
   0.15 it renders as dark rock. Glowing head, cooling tail.
-- **HELP!** dispatches helpers. A yellow digger drives from the
-  village to a wall slot (3 fixed slots, columns 20, 32, 41; ahead of the lava
-  front if it is flowing) and raises the wall over 1.5 s. Only a finished wall
-  bumps the terrain so the lava re-traces around it. If the lava reaches the
-  slot first, the vehicle turns around and goes home. If lava is flowing, the
-  firetruck also drives to the front, sprays it to rock, and returns.
+- **Lava accumulates:** when a cell cools, its molten depth bakes into a
+  permanent `ground[]` berm (capped at 24 px). New eruptions route over the
+  pristine terrain but can only advance where the raised surface lets them —
+  so repeated eruptions pile the ground higher and later flows crest over
+  earlier rock. A ruin sitting on a real berm (ground > 8 px) needs the
+  construction vehicle to clear the site (scoop the ground flat) before the
+  house can be rebuilt.
+- **BUILD** dispatches the yellow digger to a wall slot (3 fixed slots,
+  columns 20, 32, 41; ahead of the lava front if it is flowing) and raises
+  the wall over 1.5 s. Only a finished wall bumps the terrain so the lava
+  re-traces around it. If the lava reaches the slot first, the vehicle turns
+  around and goes home.
+- **HELP!** dispatches the firetruck: it drives to the front, sprays it to
+  rock, and returns. Friendly no-op if there is no lava flowing.
 - **GO TO SAFETY** sends villagers and animals uphill to the safe hill.
   Houses the lava reaches become ruins or catch fire; after the flow cools,
   a recovery loop rebuilds the village and ends with the birds coming back.
@@ -85,7 +95,8 @@ node games/volcano-village/style/build-sprites-js.mjs
 ## Controls
 
 - **ERUPT** (key: **Space**) — more clicks = larger, longer flow.
-- **HELP!** (key: **Right Shift**; Left Shift does nothing) — helpers build a wall so the lava goes around, and spray the lava front until it turns to rock.
+- **BUILD** (key: **B**) — send the construction vehicle to build a wall so the lava goes around.
+- **HELP!** (key: **Right Shift**; Left Shift does nothing) — spray the lava front with the firetruck until it turns to rock.
 - **GO TO SAFETY** — move everyone to the safe hill.
 
 ## The vent never stays stuck (PLAN-VENT.md)
@@ -110,17 +121,22 @@ node games/volcano-village/style/build-sprites-js.mjs
 node smoke.mjs
 ```
 
-36 assertions (S0-S34 plus S9b), all passing. Slice 1 covers S0-S6 (labels, terrain,
+52 assertions (S0-S50 plus S9b), all passing. Slice 1 covers S0-S6 (labels, terrain,
 erupt, stepped flow, 10s stop, cooling, determinism). Slice 2a adds S7-S10
 (wall placement, lava goes around, truck dispatch, spray and return). Slice 2b
 adds S11-S15 (villagers, evacuation, house ruins/fire, recovery). S9b and S16
 came from the 2026-11-27 review, S17-S20 from helpers, S21-S23 from lava fx, S24-S28 from the vent fix
-(no permanent seal, cap burst, boil-over, 20-cycle soak, keys), and S29-S34 from the
+(no permanent seal, cap burst, boil-over, 20-cycle soak, keys), S29-S34 from the
 rescue helicopter (trigger, visible within 1 s, douse to intact, leave once per cycle,
-determinism, 600-frame draw).
+determinism, 600-frame draw), S35-S42 from recovery bug fixes and the rebuild
+button, S43-S47 from lava accumulation (berms pile higher, flows crest over
+cooled rock, cooling bakes ground, replanted trees sit on berms, the vehicle
+clears a berm-covered ruin before rebuild), and S48-S50 from the BUILD/HELP
+split (BUILD dispatches only the builder, HELP only the truck, a BUILD wall
+changes the lava route).
 The pixel-art port changed no assertion. The last line prints
 `VOLCANO VILLAGE SMOKE OK`.
 
 ## Next
 
-Screenshot capture for the README, then a clarity pass with kids.
+Kid-clarity pass (each button's effect visible within ~1s), then publish to the public Pages mirror.
