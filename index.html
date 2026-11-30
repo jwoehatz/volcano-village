@@ -19,6 +19,16 @@ button.big:active{transform:translateY(4px)}
 button.big small.key{font-size:11px;letter-spacing:.05em;padding:2px 4px;background:#14101e;color:#f4b48a;text-shadow:none;align-self:flex-end;margin-bottom:-6px}
 button.inactive{opacity:.55;cursor:default}
 .tag{position:fixed;right:12px;top:10px;font-size:10px;color:#f4b48a;letter-spacing:.1em;pointer-events:none}.tag span{color:#ff8a1e}
+/* portrait phones: camera crop (140x180 window into the 320x180 world) +
+   vertical button column. Landscape keeps the exact layout above. */
+@media (orientation:portrait){
+  #game{bottom:300px}
+  canvas{width:min(100%,calc((100vh - 300px)*140/180));aspect-ratio:140/180}
+  #ui{flex-direction:column;height:auto;max-height:300px;gap:8px;padding:8px 12px}
+  button.big{flex:none;height:48px;font-size:16px;gap:10px}
+  button.big img{width:28px;height:28px}
+  button.big small.key{display:none}
+}
 </style></head><body>
 <main id="game" aria-label="Volcano Village"><canvas id="cv" width="320" height="180"></canvas></main>
 <div class="tag">POWERED BY HATZ<span>.</span>AI</div>
@@ -939,6 +949,47 @@ function bay(x,y){ return BAYER[((y&3)<<2)|(x&3)]; }
 const VX=VENT*5+2;                       // vent centre column in pixels
 const WALL_HALF=11;                      // wall sprite drawn 22 px wide, centred on its slot
 
+// ---- portrait camera crop ---- (landscape is untouched: camX stays 0 there)
+// In portrait the visible canvas is a 140x180 window into the 320x180 back
+// buffer; draw() translates by -camX so the crop follows the action. The
+// bitmap is narrower than the world, so the blit clips itself — no source-rect
+// math. Integer-snapped, eased with a lerp, zero per-frame allocations (R10c).
+const CAM_W=140;                         // crop width in back-buffer px
+const cam={x:0,fx:0,tx:0,on:false};      // x: snapped offset, fx: eased float, tx: target
+function camResize(){
+  const portrait=window.matchMedia?
+    window.matchMedia('(orientation:portrait)').matches:
+    (window.innerHeight||0)>(window.innerWidth||0);
+  if(portrait===cam.on) return;
+  cam.on=portrait;
+  // the visible canvas bitmap becomes the crop window itself: 140x180 in
+  // portrait (everything right of x=140 clips), back to the full 320 in
+  // landscape. CSS aspect-ratio matches, so pixels stay square.
+  cv.width=portrait?CAM_W:BW;
+  if(!portrait){ cam.x=0; cam.fx=0; cam.tx=0; }
+  else cam.tx=cam.x;                     // keep the current view when rotating
+}
+function camTick(){
+  if(!cam.on) return;
+  // priority: active lava front > moving firetruck > helicopter > village
+  let t=-1;
+  const f=lavaFront();
+  if(f>=0) t=f*5+2-CAM_W/2;
+  else if(truck.mode!==0) t=(colX(truck.x)+COL_W/2)/PXS-CAM_W/2;
+  else if(heli.mode!==0) t=(colX(heli.x)+COL_W/2)/PXS-CAM_W/2;
+  else t=colX(50)+COL_W/2-CAM_W/2;       // village centre default
+  const max=BW-CAM_W;
+  cam.tx=t<0?0:t>max?max:t;
+  // ease in a float accumulator — snapping cam.x itself would truncate away
+  // the fractional gain each tick and stall the ease short of the target
+  cam.fx+=(cam.tx-cam.fx)*0.15;
+  if(cam.tx-cam.fx<0.5&&cam.tx-cam.fx>-0.5) cam.fx=cam.tx;
+  cam.x=cam.fx|0;                        // integer snap: crisp pixels
+}
+camResize();
+window.addEventListener('resize',camResize);
+window.addEventListener('orientationchange',camResize);
+
 function colX(c){return c*COL_W;}
 function groundY(c){return H-TERRAIN[c]-ground[c];}
 // per-pixel ground line: pristine terrain, then raised ground (cooled lava)
@@ -1042,7 +1093,10 @@ function draw(){
   ctx.setTransform(1,0,0,1,0,0);
   ctx.imageSmoothingEnabled=false;
   const ox=since<3?Math.round(Math.sin(since*9)*(1-since/3)):0; // tiny gentle wobble, whole pixels
-  if(ox) ctx.setTransform(1,0,0,1,ox,0);
+  // portrait camera: shift the whole scene left by the crop offset (the
+  // narrower bitmap clips the right side). Landscape: cam.x is 0 — no change.
+  if(cam.on&&cam.x) ctx.setTransform(1,0,0,1,-cam.x,ox);
+  else if(ox) ctx.setTransform(1,0,0,1,ox,0);
   if(bgc) ctx.drawImage(bgc,0,0); else blit('sky',0,0);
   drawRock();   // --- lava accumulation --- raised ground from cooled lava
   drawVent(ft,since);
@@ -1136,9 +1190,10 @@ function draw(){
   // birds
   for(let i=0;i<BIRDS.length;i++) blit('bird',bx[i]/PXS-3,by[i]/PXS+(((sim.tick>>1)+i)&1));
   if(fx.on) LFX.drawEmbers(ctx,ft);
-  // countdown bar (no numbers): the eruption window draining
+  // countdown bar (no numbers): the eruption window draining — centred on the
+  // visible crop in portrait (cam.on), on the full world in landscape
   if(sim.windowTicks>0){
-    const w=60, x=(BW-w)>>1, fw=Math.round(w*sim.windowTicks/WINDOW_TICKS);
+    const w=60, vw=cam.on?CAM_W:BW, x=(vw-w)>>1, fw=Math.round(w*sim.windowTicks/WINDOW_TICKS);
     ctx.fillStyle=P.k; ctx.fillRect(x-1,4,w+2,5);
     ctx.fillStyle=P.s; ctx.fillRect(x,5,w,3);
     ctx.fillStyle=P.M; ctx.fillRect(x,5,fw,3);
@@ -1252,6 +1307,7 @@ function frame(t){
   if(!last)last=t;
   acc+=t-last; last=t;
   while(acc>=STEP_MS){ stepSim(); acc-=STEP_MS; }
+  camTick();
   draw();
   syncRebuildBtn();
   requestAnimationFrame(frame);
@@ -1275,6 +1331,8 @@ window.__GAME__={fx,LFX,sim,branches,heat,rocked,TERRAIN,draw,reset,erupt,stepSi
   truckRef:()=>({x:truck.x,dir:truck.dir,mode:truck.mode,timer:truck.timer}),
   HELI,hprog,dropsLive,heliRef:()=>({x:heli.x,mode:heli.mode,timer:heli.timer,target:heli.target,cycle:heli.cycle,flights:heli.flights,eruptCycle}),
   wallsBuiltRef:()=>wallsBuilt, rebuildPress, syncRebuildBtn,
+  // --- portrait camera --- exports for S51-S54
+  cam, camResize, camTick, CAM_W, BW, BH,
   evacRef:()=>evacuating, recRef:()=>({active:rec.active,done:rec.done,
     ruins:rec.ruinsTotal,scorched:rec.scorchedTotal})};
 })();

@@ -12,7 +12,15 @@ SAFETY moves villagers and animals to the hill, and the village rebuilds
 afterward. Cooled lava piles up as permanent raised ground that new flows
 creep over.
 
-Screenshots: shots/ — 18 JPEGs (01-idle … 10-embers, 11-cap-burst, 12-boil-over, 13-heli-rescue, 14-heli-arrive, 15-lava-pile, 16-tree-raised, 17-clear-site, 18-return-home), regenerate with `node shots/capture.mjs`.
+Screenshots: shots/ — 18 JPEGs (01-idle … 10-embers, 11-cap-burst, 12-boil-over, 13-heli-rescue, 14-heli-arrive, 15-lava-pile, 16-tree-raised, 17-clear-site, 18-return-home), regenerate with `node shots/capture.mjs`. Portrait verification shots: `portrait-01-initial.jpg`, `portrait-02-erupt.jpg`, `portrait-03-truck.jpg` (390×844 phone viewport), regenerate with `node shots/capture-portrait.mjs`.
+
+**Portrait mode (2026-11-30):** on portrait phones the game shows a 140×180
+world-px camera crop of the same 320×180 landscape (full height, no squashing).
+The camera eases toward the action — the lava front first, then the firetruck,
+then the helicopter, else the village — and stays integer-snapped so the pixel
+art stays crisp. The canvas is `aspect-ratio: 140/180`; the four buttons stack
+vertically below it at 48 px touch height (key hints hidden). Landscape is
+unchanged: camera off, full 320-px view.
 
 **Pixel art (2026-11-27):** the game now renders true pixel art: a 320×180 back buffer scaled ×4 nearest-neighbour, a fixed 32-colour palette, sprites authored as code in `style/sprites.px.js`, and lava/embers drawn as 1 px palette rects with a Bayer-dithered glow. The brightest colour (`#fff6c8`) belongs to lava only. See `PLAN-PIXEL-ART.md`.
 
@@ -41,6 +49,9 @@ only; works from file:// and GitHub Pages with no server or build at runtime.
 - `smoke.mjs` — headless behavioral smoke harness (node:vm + DOM stub, drives
   the sim through `window.__GAME__`). Run: `node smoke.mjs`.
 - `shots/capture.mjs` — reproducible Playwright screenshot capture (18 shots).
+- `shots/capture-portrait.mjs` — Playwright portrait capture (3 shots at
+  390×844; needs `PLAYWRIGHT_DIR` and `CHROME` env vars, stops its server
+  after capture).
 - `shots/verify-pixels.mjs` — numeric pixel checks on the back buffer
   (colour count, off-palette pixels, lava-is-brightest).
 - `PLAN-*.md` — design docs (slice 1, 2a, 2b, helpers, scale-up, lava fx, pixel art).
@@ -99,6 +110,9 @@ node games/volcano-village/style/build-sprites-js.mjs
 - **HELP!** (key: **Right Shift**; Left Shift does nothing) — spray the lava front with the firetruck until it turns to rock.
 - **GO TO SAFETY** — move everyone to the safe hill.
 
+On portrait phones the same four buttons stack vertically under the camera
+crop; the keyboard hints are hidden (touch only).
+
 ## The vent never stays stuck (PLAN-VENT.md)
 
 - **Boil-over:** if the village-side outlet has crusted over, ERUPT makes lava
@@ -121,7 +135,7 @@ node games/volcano-village/style/build-sprites-js.mjs
 node smoke.mjs
 ```
 
-52 assertions (S0-S50 plus S9b), all passing. Slice 1 covers S0-S6 (labels, terrain,
+56 assertions (S0-S54 plus S9b), all passing. Slice 1 covers S0-S6 (labels, terrain,
 erupt, stepped flow, 10s stop, cooling, determinism). Slice 2a adds S7-S10
 (wall placement, lava goes around, truck dispatch, spray and return). Slice 2b
 adds S11-S15 (villagers, evacuation, house ruins/fire, recovery). S9b and S16
@@ -133,7 +147,9 @@ button, S43-S47 from lava accumulation (berms pile higher, flows crest over
 cooled rock, cooling bakes ground, replanted trees sit on berms, the vehicle
 clears a berm-covered ruin before rebuild), and S48-S50 from the BUILD/HELP
 split (BUILD dispatches only the builder, HELP only the truck, a BUILD wall
-changes the lava route).
+changes the lava route). S51-S54 cover portrait camera (resize switches the
+canvas to the 140-px crop, camera tracks the lava front, eases without
+stalling, and follows the truck when no lava is flowing).
 The pixel-art port changed no assertion. The last line prints
 `VOLCANO VILLAGE SMOKE OK`.
 
